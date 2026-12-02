@@ -112,7 +112,7 @@ const form = $("form");
 let tool = "video";
 
 const CONFIG = {
-  video:    { button: "Crear vídeo",  label: "Qué debe pasar en el vídeo (opcional)", ph: "La cámara se acerca despacio mientras el humo se mueve al fondo", wait: "Creando el vídeo. Suele tardar entre 1 y 3 minutos." },
+  video:    { button: "Crear vídeo",  label: "Qué debe pasar en el vídeo (opcional). El sonido se crea solo.", ph: "La cámara se acerca despacio mientras el humo se mueve al fondo", wait: "Creando el vídeo. Suele tardar entre 1 y 3 minutos." },
   image:    { button: "Crear imagen", label: "Describe la imagen",                     ph: "Retrato de estudio, luz dorada, fondo desenfocado",                wait: "Creando la imagen. Suele tardar unos segundos." },
   faceswap: { button: "Cambiar cara", label: "",                                       ph: "",                                                                 wait: "Cambiando la cara. Puede tardar un minuto." },
 };
@@ -278,12 +278,13 @@ form.addEventListener("submit", async (ev) => {
         let el;
         if (s.type === "video") {
           el = document.createElement("video");
-          Object.assign(el, { src: s.url, controls: true, autoplay: true, loop: true, muted: true, playsInline: true });
+          Object.assign(el, { src: s.url, controls: true, autoplay: true, loop: false, muted: false, playsInline: true });
         } else {
           el = document.createElement("img");
           el.src = s.url; el.alt = "Resultado";
         }
         $("screen").appendChild(el);
+        if (s.type === "video") el.play().catch(() => setMsg("Listo. Toca ▶ para ver el vídeo con sonido."));
         $("dl").href = s.url; $("dl").style.display = "inline-block";
         setMsg("Listo.");
         loadMe();
