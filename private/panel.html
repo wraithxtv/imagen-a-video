@@ -195,6 +195,11 @@ async function loadMe() {
       for (const o of me.videoOptions) sel.add(new Option(`${o.seconds} segundos`, o.key));
     }
     $("who").textContent = me.email;
+    if (me.admin && !$("adminLink")) {
+      const a = document.createElement("a");
+      a.id = "adminLink"; a.href = "/admin"; a.className = "nav-btn"; a.textContent = "Admin";
+      $("logout").before(a);
+    }
     $("credits").textContent = me.admin ? "Admin" : (me.free ? "1ª generación gratis · " : "") + me.credits + " créditos";
     $("buy").hidden = !me.canBuy;
     refreshButton();

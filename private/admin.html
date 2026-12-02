@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>wraithx.ai | Admin</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+  .admin-table { width:100%; border-collapse:collapse; }
+  .admin-table th, .admin-table td { text-align:left; padding:10px 8px; border-bottom:1px solid rgba(255,255,255,.12); }
+  .admin-table td.num { font-variant-numeric: tabular-nums; }
+  .table-wrap { overflow-x:auto; }
+</style>
+</head>
+<body>
+<header class="nav">
+  <div class="container nav-inner">
+    <a class="brand" href="/panel"><span class="brand-mark"></span><span>wraithx.ai</span></a>
+    <div class="nav-links">
+      <a class="nav-btn" href="/panel">Volver al panel</a>
+    </div>
+  </div>
+</header>
+
+<main class="container panel-wrap">
+  <div class="glass-card topbar">
+    <div>
+      <h1>Admin</h1>
+      <span class="sub" id="count">Cargando usuarios…</span>
+    </div>
+  </div>
+
+  <section class="panel-card">
+    <h2>Usuarios</h2>
+    <div class="table-wrap">
+      <table class="admin-table" id="t">
+        <thead><tr><th>Correo</th><th>Créditos</th><th>Alta</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <p id="msg" role="status" aria-live="polite"></p>
+  </section>
+</main>
+
+<script>
+const tb = document.querySelector("#t tbody");
+const msg = document.getElementById("msg");
+const setMsg = (t, err = false) => { msg.textContent = t; msg.className = err ? "error" : ""; };
+
+async function load() {
+  const r = await fetch("/api/admin/users");
+  if (r.status === 401) { location.href = "/login"; return; }
+  if (!r.ok) { setMsg("No tienes permiso para ver esta página.", true); return; }
+  const users = await r.json();
+  document.getElementById("count").textContent = users.length + (users.length === 1 ? " usuario" : " usuarios");
+  tb.innerHTML = "";
+  for (const u of users) {
+    const tr = tb.insertRow();
+    tr.insertCell().textContent = u.email;
+    const c = tr.insertCell(); c.className = "num"; c.textContent = u.credits;
+    tr.insertCell().textContent = u.createdAt ? new Date(u.createdAt).toLocaleDateString("es-ES") : "";
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "nav-btn"; b.textContent = "Dar créditos";
+    b.addEventListener("click", async () => {
+      const n = parseInt(prompt("Créditos para " + u.email + " (negativo para quitar):", "10"), 10);
+      if (!n) return;
+      const res = await fetch("/api/admin/credits", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: u.email, amount: n }),
+      });
+      const d = await res.json().catch(() => ({}));
+      setMsg(res.ok ? u.email + " ahora tiene " + d.credits + " créditos." : (d.error || "No se pudo."), !res.ok);
+      if (res.ok) load();
+    });
+    tr.insertCell().appendChild(b);
+  }
+}
+load();
+</script>
+</body>
+</html>
