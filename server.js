@@ -18,26 +18,32 @@ const PORT = process.env.PORT || 3000;
 //  - image:    by_prompt / NANO_BANANA_2_1   (1 crédito a 1K)
 //  - faceswap: faceswap / SEEDREAM_5_5       (2 créditos a 1K)
 // Se pueden cambiar con las variables ZEN_VIDEO_MODEL y ZEN_IMAGE_MODEL.
+// Los vídeos se generan con sonido. Este texto se añade al prompt para que el audio
+// suene real (ambiente, efectos y voces naturales), sin música de fondo.
+const AUDIO_HINT = "Include realistic, synchronized sound as if recorded live on location: natural ambient noise, sound effects that match every action and, if people speak or react, natural voices. No background music.";
+const withAudio = (prompt) => `${prompt ? prompt.replace(/[.\s]+$/, "") + ". " : ""}${AUDIO_HINT}`;
+
 const TOOLS = {
   video: {
     tool: "videogen",
     files: ["image"],
     defaultOption: "5",
     // Opciones de duración. cost = créditos de TU web; los de ZenCreator van entre paréntesis.
-    //  5 s  -> seedance_pro_fast  720p (4 créditos ZenCreator)
-    //  30 s -> seedance_2_5_flash 480p (41 créditos ZenCreator; a 720p serían 91)
+    // Los dos modelos generan el sonido junto con el vídeo.
+    //  5 s  -> seedance_v1_5_pro   720p con audio (8 créditos ZenCreator)
+    //  30 s -> seedance_2_5_flash  480p con audio (41 créditos ZenCreator; a 720p serían 91)
     // freeOk: si la "primera gratis" se puede usar en esta opción.
     options: {
-      "5":  { seconds: 5,  model: "seedance_pro_fast",  resolution: "720p", cost: 5,  freeOk: true },
+      "5":  { seconds: 5,  model: "seedance_v1_5_pro",  resolution: "720p", cost: 10, freeOk: true },
       "30": { seconds: 30, model: "seedance_2_5_flash", resolution: "480p", cost: 50, freeOk: false },
     },
     build: ({ assets, prompt, opt }) => ({
       ref_asset: assets.image,
       model: opt.model,
-      prompt,
+      prompt: withAudio(prompt),
       duration: opt.seconds,
       resolution: opt.resolution,
-      generate_audio: false,
+      generate_audio: true,
     }),
   },
   image: {
