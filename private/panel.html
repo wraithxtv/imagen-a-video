@@ -1,1 +1,227 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>wraithx.ai | Panel</title>
 
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="nav">
+  <div class="container nav-inner">
+    <a class="brand" href="/"><span class="brand-mark"></span><span>wraithx.ai</span></a>
+    <div class="nav-links">
+      <span class="who" id="who"></span>
+      <button class="nav-btn" id="logout" type="button">Cerrar sesión</button>
+    </div>
+  </div>
+</header>
+
+<main class="container panel-wrap">
+  <div class="glass-card topbar">
+    <div>
+      <h1>Panel</h1>
+      <span class="sub">Elige una herramienta y crea tu contenido.</span>
+    </div>
+  </div>
+
+  <div class="studio-grid">
+    <section class="panel-card">
+      <h2>Herramientas</h2>
+      <div class="tabs" role="tablist" aria-label="Herramientas">
+          <button class="tab" role="tab" data-tool="video" aria-selected="true">Imagen a vídeo</button>
+          <button class="tab" role="tab" data-tool="image" aria-selected="false">Crear imagen</button>
+          <button class="tab" role="tab" data-tool="faceswap" aria-selected="false">Cambiar cara</button>
+        </div>
+      <form id="form">
+          <div class="field" data-for="video">
+            <span class="l">Imagen</span>
+            <label class="drop">
+              <input type="file" name="image" accept="image/*">
+              <strong>Elige una imagen o suéltala aquí</strong>
+              <span>PNG, JPG o WebP, hasta 8 MB</span>
+            </label>
+          </div>
+
+          <div class="field" data-for="faceswap" hidden>
+            <span class="l">Foto donde se cambiará la cara</span>
+            <label class="drop">
+              <input type="file" name="target" accept="image/*">
+              <strong>Elige la foto base</strong>
+              <span>PNG, JPG o WebP, hasta 8 MB</span>
+            </label>
+          </div>
+          <div class="field" data-for="faceswap" hidden>
+            <span class="l">Foto de la cara que quieres poner</span>
+            <label class="drop">
+              <input type="file" name="face" accept="image/*">
+              <strong>Elige la foto de la cara</strong>
+              <span>Mejor de frente y con buena luz</span>
+            </label>
+          </div>
+          <label class="check field" data-for="faceswap" hidden>
+            <input type="checkbox" name="consent" value="true">
+            <span>Tengo permiso de las personas que salen en estas fotos y no voy a usar el resultado para engañar ni dañar a nadie.</span>
+          </label>
+
+          <div class="field" data-for="video image">
+            <label class="l" for="prompt" id="promptLabel">Qué debe pasar en el vídeo (opcional)</label>
+            <textarea id="prompt" name="prompt" maxlength="500"></textarea>
+          </div>
+
+          <button class="go" id="go" type="submit">Crear vídeo</button>
+        </form>
+    </section>
+
+    <section class="panel-card">
+      <h2>Resultado</h2>
+      <div class="frame" id="frame">
+        <div class="screen" id="screen"><span>Tu resultado aparecerá aquí</span></div>
+        <div class="bar"><i></i></div>
+      </div>
+      <p id="msg" role="status" aria-live="polite"></p>
+      <a class="dl" id="dl" href="#" download target="_blank" rel="noopener">Descargar</a>
+    </section>
+  </div>
+</main>
+
+<footer class="footer">
+  <div class="container">wraithx.ai © 2026. Usa solo imágenes sobre las que tengas permiso.</div>
+</footer>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const form = $("form");
+let tool = "video";
+
+const CONFIG = {
+  video:    { button: "Crear vídeo",  label: "Qué debe pasar en el vídeo (opcional)", ph: "La cámara se acerca despacio mientras el humo se mueve al fondo", wait: "Creando el vídeo. Suele tardar entre 1 y 3 minutos." },
+  image:    { button: "Crear imagen", label: "Describe la imagen",                     ph: "Retrato de estudio, luz dorada, fondo desenfocado",                wait: "Creando la imagen. Suele tardar unos segundos." },
+  faceswap: { button: "Cambiar cara", label: "",                                       ph: "",                                                                 wait: "Cambiando la cara. Puede tardar un minuto." },
+};
+
+function setMsg(text, isError = false) {
+  $("msg").textContent = text;
+  $("msg").className = isError ? "error" : "";
+}
+
+function selectTool(next) {
+  tool = next;
+  document.querySelectorAll(".tab").forEach((t) =>
+    t.setAttribute("aria-selected", String(t.dataset.tool === next)));
+  document.querySelectorAll("[data-for]").forEach((el) => {
+    el.hidden = !el.dataset.for.split(" ").includes(next);
+  });
+  const c = CONFIG[next];
+  $("go").textContent = c.button;
+  $("promptLabel").textContent = c.label;
+  $("prompt").placeholder = c.ph;
+  setMsg("");
+}
+document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => selectTool(t.dataset.tool)));
+
+// Vista previa de cada imagen dentro de su cuadro
+form.querySelectorAll(".drop").forEach((drop) => {
+  const input = drop.querySelector("input");
+  const title = drop.querySelector("strong");
+  const original = title.textContent;
+  const show = (f) => {
+    title.textContent = f.name;
+    drop.querySelector("img")?.remove();
+    const img = document.createElement("img");
+    img.alt = "Vista previa";
+    img.src = URL.createObjectURL(f);
+    drop.appendChild(img);
+  };
+  input.addEventListener("change", () => input.files[0] ? show(input.files[0]) : (title.textContent = original));
+  ["dragenter", "dragover"].forEach((e) => drop.addEventListener(e, (ev) => { ev.preventDefault(); drop.classList.add("over"); }));
+  ["dragleave", "drop"].forEach((e) => drop.addEventListener(e, (ev) => { ev.preventDefault(); drop.classList.remove("over"); }));
+  drop.addEventListener("drop", (ev) => {
+    if (ev.dataTransfer.files[0]) { input.files = ev.dataTransfer.files; show(input.files[0]); }
+  });
+});
+
+// Si la sesión terminó, vuelve a la pantalla de acceso
+async function api(url, options) {
+  const res = await fetch(url, options);
+  if (res.status === 401) { location.href = "/login"; throw new Error("Tu sesión terminó. Entra de nuevo."); }
+  return res;
+}
+
+$("logout").addEventListener("click", async () => {
+  await fetch("/api/logout", { method: "POST" });
+  location.href = "/";
+});
+
+fetch("/api/me").then((r) => r.ok ? r.json() : null).then((d) => { if (d) $("who").textContent = d.email; }).catch(() => {});
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const REQUIRED = { video: ["image"], image: [], faceswap: ["target", "face"] };
+
+form.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+
+  // Solo se envían los campos de la herramienta activa
+  const body = new FormData();
+  for (const name of REQUIRED[tool]) {
+    const f = form.elements[name].files[0];
+    if (!f) return setMsg("Sube todas las imágenes primero.", true);
+    body.append(name, f);
+  }
+  const prompt = $("prompt").value.trim();
+  if (tool === "image" && !prompt) return setMsg("Escribe una descripción.", true);
+  if (tool !== "faceswap") body.append("prompt", prompt);
+  if (tool === "faceswap") {
+    if (!form.elements.consent.checked) return setMsg("Confirma que tienes permiso para usar esas caras.", true);
+    body.append("consent", "true");
+  }
+
+  $("go").disabled = true;
+  $("frame").classList.add("working");
+  $("dl").style.display = "none";
+  setMsg("Enviando…");
+
+  try {
+    const res = await api(`/api/generate/${tool}`, { method: "POST", body });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "No se pudo iniciar la generación.");
+
+    setMsg(CONFIG[tool].wait);
+    const started = Date.now();
+    while (Date.now() - started < 6 * 60 * 1000) {
+      await sleep(4000);
+      const s = await (await api(`/api/status/${encodeURIComponent(data.id)}`)).json();
+      if (s.state === "done") {
+        $("screen").innerHTML = "";
+        let el;
+        if (s.type === "video") {
+          el = document.createElement("video");
+          Object.assign(el, { src: s.url, controls: true, autoplay: true, loop: true, muted: true, playsInline: true });
+        } else {
+          el = document.createElement("img");
+          el.src = s.url; el.alt = "Resultado";
+        }
+        $("screen").appendChild(el);
+        $("dl").href = s.url; $("dl").style.display = "inline-block";
+        setMsg("Listo.");
+        return;
+      }
+      if (s.state === "failed") throw new Error(s.error || "La generación falló.");
+    }
+    throw new Error("Está tardando más de lo normal. Inténtalo de nuevo en un rato.");
+  } catch (err) {
+    setMsg(err.message, true);
+  } finally {
+    $("go").disabled = false;
+    $("frame").classList.remove("working");
+  }
+});
+
+selectTool("video");
+</script>
+</body>
+</html>
