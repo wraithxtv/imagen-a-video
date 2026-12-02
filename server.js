@@ -289,6 +289,50 @@ app.get("/panel", requireAuth, (req, res) => {
   res.sendFile(path.join(__dirname, "private", "panel.html"));
 });
 
+/* ---------- Administración ---------- */
+// Solo los correos de ADMIN_EMAILS. Para la página, quien no es admin vuelve al panel.
+function requireAdmin(req, res, next) {
+  if (ADMINS.has(req.user)) return next();
+  if (req.path.startsWith("/api/")) return res.status(403).json({ error: "No autorizado." });
+  res.redirect("/panel");
+}
+
+app.get("/admin", requireAuth, requireAdmin, (req, res) => {
+  res.sendFile(path.join(__dirname, "private", "admin.html"));
+});
+
+app.get("/api/admin/users", requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const r = await db.query(
+      `SELECT email, credits, created_at AS "createdAt" FROM users ORDER BY created_at DESC LIMIT 500`
+    );
+    res.json(r.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Error al leer los usuarios." });
+  }
+});
+
+// amount puede ser negativo para quitar créditos; el saldo nunca baja de 0
+app.post("/api/admin/credits", requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const amount = parseInt(req.body?.amount, 10);
+    if (!email || !Number.isInteger(amount) || amount === 0 || Math.abs(amount) > 10000) {
+      return res.status(400).json({ error: "Datos no válidos." });
+    }
+    const r = await db.query(
+      "UPDATE users SET credits = GREATEST(credits + $2, 0) WHERE email = $1 RETURNING email, credits",
+      [email, amount]
+    );
+    if (r.rowCount === 0) return res.status(404).json({ error: "Usuario no encontrado." });
+    res.json(r.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Error al actualizar los créditos." });
+  }
+});
+
 function setSession(req, res, email) {
   res.setHeader(
     "Set-Cookie",
