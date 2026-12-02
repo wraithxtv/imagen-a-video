@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>wraithx.ai | Acceder</title>
+
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="bg-orb orb-one"></div>
+<div class="bg-orb orb-two"></div>
+<div class="bg-orb orb-three"></div>
+
+<header class="nav">
+  <div class="container nav-inner">
+    <a class="brand" href="/"><span class="brand-mark"></span><span>wraithx.ai</span></a>
+    <nav class="nav-links"><a href="/" class="nav-btn">Volver al inicio</a></nav>
+  </div>
+</header>
+
+<main class="auth-shell">
+  <div class="container auth-layout">
+    <div class="auth-intro">
+      <div class="eyebrow">IA • imagen • vídeo</div>
+      <h1>Empieza a crear <span class="gradient-text">contenido.</span></h1>
+      <p>Entra con tu cuenta para usar las herramientas de wraithx.ai.</p>
+      <ul>
+        <li class="c-cyan">Imagen a vídeo</li>
+        <li class="c-purple">Crear imagen desde una descripción</li>
+        <li class="c-orange">Cambiar cara, con permiso de las personas</li>
+      </ul>
+    </div>
+
+    <section class="glass-card auth-card">
+      <h2>Bienvenido de nuevo</h2>
+      <p>Accede con tu correo y tu contraseña.</p>
+      <form id="loginForm" class="auth-form" novalidate>
+        <div>
+          <label class="l" for="email">Correo</label>
+          <input class="txt" id="email" name="email" type="email" autocomplete="username" placeholder="Tu correo" required>
+        </div>
+        <div>
+          <label class="l" for="password">Contraseña</label>
+          <div class="pw">
+            <input class="txt" id="password" name="password" type="password" autocomplete="current-password" placeholder="Tu contraseña" required>
+            <button type="button" id="toggle" aria-controls="password">Mostrar</button>
+          </div>
+        </div>
+        <button class="go" id="go" type="submit">Entrar</button>
+        <p id="msg" class="form-msg" role="status" aria-live="polite"></p>
+      </form>
+    </section>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+function say(text, isError) { $("msg").textContent = text; $("msg").className = "form-msg" + (isError ? " error" : ""); }
+
+$("toggle").addEventListener("click", () => {
+  const show = $("password").type === "password";
+  $("password").type = show ? "text" : "password";
+  $("toggle").textContent = show ? "Ocultar" : "Mostrar";
+});
+
+$("loginForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const email = $("email").value.trim();
+  const password = $("password").value;
+  if (!email || !password) return say("Escribe tu correo y tu contraseña.", true);
+
+  $("go").disabled = true;
+  say("Entrando…", false);
+  try {
+    const res = await fetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email, password }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "No se pudo entrar.");
+    location.href = "/panel";
+  } catch (err) {
+    say(err.message, true);
+    $("go").disabled = false;
+  }
+});
+</script>
+</body>
+</html>
