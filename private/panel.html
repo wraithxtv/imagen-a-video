@@ -15,13 +15,21 @@
   <div class="container nav-inner">
     <a class="brand" href="/"><span class="brand-mark"></span><span>wraithx.ai</span></a>
     <div class="nav-links">
+      <span class="who" id="credits"></span>
       <span class="who" id="who"></span>
+      <button class="nav-btn" id="buy" type="button" hidden>Comprar créditos</button>
       <button class="nav-btn" id="logout" type="button">Cerrar sesión</button>
     </div>
   </div>
 </header>
 
 <main class="container panel-wrap">
+  <div class="glass-card" id="packsBox" hidden style="margin-bottom:16px;padding:16px">
+    <strong>Comprar créditos</strong>
+    <p class="sub" id="packsSub" style="margin:6px 0 12px"></p>
+    <div id="packs" style="display:flex;gap:8px;flex-wrap:wrap"></div>
+  </div>
+
   <div class="glass-card topbar">
     <div>
       <h1>Panel</h1>
@@ -67,6 +75,11 @@
             <input type="checkbox" name="consent" value="true">
             <span>Tengo permiso de las personas que salen en estas fotos y no voy a usar el resultado para engañar ni dañar a nadie.</span>
           </label>
+
+          <div class="field" data-for="video">
+            <label class="l" for="duration">Duración</label>
+            <select class="txt" id="duration" name="duration" style="width:100%"></select>
+          </div>
 
           <div class="field" data-for="video image">
             <label class="l" for="prompt" id="promptLabel">Qué debe pasar en el vídeo (opcional)</label>
@@ -117,7 +130,7 @@ function selectTool(next) {
     el.hidden = !el.dataset.for.split(" ").includes(next);
   });
   const c = CONFIG[next];
-  $("go").textContent = c.button;
+  refreshButton();
   $("promptLabel").textContent = c.label;
   $("prompt").placeholder = c.ph;
   setMsg("");
@@ -157,7 +170,69 @@ $("logout").addEventListener("click", async () => {
   location.href = "/";
 });
 
-fetch("/api/me").then((r) => r.ok ? r.json() : null).then((d) => { if (d) $("who").textContent = d.email; }).catch(() => {});
+let me = null;
+function currentCost() {
+  if (!me) return null;
+  if (tool === "video") return me.videoOptions.find((o) => String(o.key) === $("duration").value) || null;
+  return { cost: me.costs[tool], freeOk: true };
+}
+function costLabel() {
+  if (!me || me.admin) return "";
+  const c = currentCost();
+  if (!c) return "";
+  if (me.free && c.freeOk) return " (gratis)";
+  return ` (${c.cost} créditos)`;
+}
+function refreshButton() { $("go").textContent = CONFIG[tool].button + costLabel(); }
+
+async function loadMe() {
+  try {
+    const r = await fetch("/api/me");
+    if (!r.ok) return;
+    me = await r.json();
+    const sel = $("duration");
+    if (sel.options.length === 0) {
+      for (const o of me.videoOptions) sel.add(new Option(`${o.seconds} segundos`, o.key));
+    }
+    $("who").textContent = me.email;
+    $("credits").textContent = me.admin ? "Admin" : (me.free ? "1ª generación gratis · " : "") + me.credits + " créditos";
+    $("buy").hidden = !me.canBuy;
+    refreshButton();
+  } catch {}
+}
+
+function showPacks() {
+  if (!me || !me.canBuy) { setMsg("Te has quedado sin créditos. Los pagos aún no están activados.", true); return; }
+  const box = $("packs");
+  box.innerHTML = "";
+  $("packsSub").textContent = "Elige un paquete. Pagas una sola vez y los créditos se añaden al momento.";
+  for (const [id, p] of Object.entries(me.packs)) {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "nav-btn";
+    b.textContent = `${p.credits} créditos · ${(p.cents / 100).toFixed(2)} ${me.currency.toUpperCase()}`;
+    b.addEventListener("click", async () => {
+      b.disabled = true;
+      try {
+        const res = await api("/api/checkout", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pack: id }) });
+        const d = await res.json().catch(() => ({}));
+        if (!res.ok || !d.url) throw new Error(d.error || "No se pudo abrir el pago.");
+        location.href = d.url;
+      } catch (err) { setMsg(err.message, true); b.disabled = false; }
+    });
+    box.appendChild(b);
+  }
+  $("packsBox").hidden = false;
+  $("packsBox").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+$("buy").addEventListener("click", showPacks);
+$("duration").addEventListener("change", refreshButton);
+
+loadMe();
+if (new URLSearchParams(location.search).get("paid")) {
+  history.replaceState(null, "", "/panel");
+  setTimeout(() => setMsg("Pago recibido. Tus créditos aparecerán en unos segundos."), 0);
+  setTimeout(loadMe, 3000); setTimeout(loadMe, 8000);
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const REQUIRED = { video: ["image"], image: [], faceswap: ["target", "face"] };
@@ -175,6 +250,8 @@ form.addEventListener("submit", async (ev) => {
   const prompt = $("prompt").value.trim();
   if (tool === "image" && !prompt) return setMsg("Escribe una descripción.", true);
   if (tool !== "faceswap") body.append("prompt", prompt);
+  const long = tool === "video" && $("duration").value === "30";
+  if (tool === "video") body.append("duration", $("duration").value);
   if (tool === "faceswap") {
     if (!form.elements.consent.checked) return setMsg("Confirma que tienes permiso para usar esas caras.", true);
     body.append("consent", "true");
@@ -188,11 +265,12 @@ form.addEventListener("submit", async (ev) => {
   try {
     const res = await api(`/api/generate/${tool}`, { method: "POST", body });
     const data = await res.json().catch(() => ({}));
+    if (res.status === 402) { showPacks(); }
     if (!res.ok) throw new Error(data.error || "No se pudo iniciar la generación.");
 
-    setMsg(CONFIG[tool].wait);
+    setMsg(long ? "Creando un vídeo de 30 segundos. Puede tardar varios minutos: no cierres esta página." : CONFIG[tool].wait);
     const started = Date.now();
-    while (Date.now() - started < 6 * 60 * 1000) {
+    while (Date.now() - started < (long ? 20 : 6) * 60 * 1000) {
       await sleep(4000);
       const s = await (await api(`/api/status/${encodeURIComponent(data.id)}`)).json();
       if (s.state === "done") {
@@ -208,14 +286,16 @@ form.addEventListener("submit", async (ev) => {
         $("screen").appendChild(el);
         $("dl").href = s.url; $("dl").style.display = "inline-block";
         setMsg("Listo.");
+        loadMe();
         return;
       }
-      if (s.state === "failed") throw new Error(s.error || "La generación falló.");
+      if (s.state === "failed") { loadMe(); throw new Error(s.error || "La generación falló."); }
     }
     throw new Error("Está tardando más de lo normal. Inténtalo de nuevo en un rato.");
   } catch (err) {
     setMsg(err.message, true);
   } finally {
+    loadMe();
     $("go").disabled = false;
     $("frame").classList.remove("working");
   }
