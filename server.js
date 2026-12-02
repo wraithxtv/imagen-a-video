@@ -2,7 +2,9 @@ import express from "express";
 import multer from "multer";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { randomUUID, randomBytes, createHmac, createHash, timingSafeEqual } from "node:crypto";
+import { randomUUID, randomBytes, createHmac, createHash, timingSafeEqual, scrypt } from "node:crypto";
+import { promisify } from "node:util";
+import pg from "pg";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -46,17 +48,34 @@ if (!API_KEY) {
   process.exit(1);
 }
 
-/* ---------- Cuentas y sesiones ---------- */
-// Usuarios permitidos, en la variable WRAITHX_USERS con este formato:
-//   correo1@ejemplo.com:clave1,correo2@ejemplo.com:clave2
-// (la clave no puede llevar comas)
-const USERS = new Map();
-for (const entry of (process.env.WRAITHX_USERS || "").split(",")) {
-  const i = entry.indexOf(":");
-  if (i < 1) continue;
-  USERS.set(entry.slice(0, i).trim().toLowerCase(), entry.slice(i + 1).trim());
+/* ---------- Base de datos y cuentas ---------- */
+// DATABASE_URL: cadena de conexión de Postgres (Neon, Supabase o Render Postgres)
+if (!process.env.DATABASE_URL) {
+  console.error("Falta DATABASE_URL. Crea una base de datos Postgres y añade su URL en Environment.");
+  process.exit(1);
 }
-if (USERS.size === 0) console.warn("Aviso: WRAITHX_USERS está vacía, nadie podrá entrar al panel.");
+const db = new pg.Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.DATABASE_SSL === "false" ? false : { rejectUnauthorized: false },
+  max: 5,
+});
+const REGISTRATION_OPEN = process.env.REGISTRATION_OPEN !== "false"; // pon "false" para cerrar el registro
+
+const scryptAsync = promisify(scrypt);
+async function hashPassword(password) {
+  const salt = randomBytes(16);
+  const key = await scryptAsync(password, salt, 64);
+  return `${salt.toString("hex")}:${key.toString("hex")}`;
+}
+async function checkPassword(password, stored) {
+  const [saltHex, keyHex] = String(stored || "").split(":");
+  if (!saltHex || !keyHex) return false;
+  const key = await scryptAsync(password, Buffer.from(saltHex, "hex"), 64);
+  const expected = Buffer.from(keyHex, "hex");
+  return key.length === expected.length && timingSafeEqual(key, expected);
+}
+const DUMMY_HASH = await hashPassword("dummy-password");
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 const SECRET = process.env.SESSION_SECRET || randomBytes(32).toString("hex");
 if (!process.env.SESSION_SECRET) {
@@ -84,18 +103,26 @@ function readUser(req) {
   if (sig.length !== expected.length || !timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
   try {
     const d = JSON.parse(Buffer.from(payload, "base64url").toString());
-    if (d.x < Date.now() || !USERS.has(d.e)) return null;
+    if (d.x < Date.now()) return null;
     return d.e;
   } catch {
     return null;
   }
 }
 
-function requireAuth(req, res, next) {
-  const user = readUser(req);
-  if (user) { req.user = user; return next(); }
-  if (req.path.startsWith("/api/")) return res.status(401).json({ error: "Tu sesión terminó. Entra de nuevo." });
-  res.redirect("/login");
+async function requireAuth(req, res, next) {
+  try {
+    const user = readUser(req);
+    if (user) {
+      const r = await db.query("SELECT 1 FROM users WHERE email = $1", [user]);
+      if (r.rowCount > 0) { req.user = user; return next(); }
+    }
+    if (req.path.startsWith("/api/")) return res.status(401).json({ error: "Tu sesión terminó. Entra de nuevo." });
+    res.redirect("/login");
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Error interno." });
+  }
 }
 
 /* ---------- Límites ---------- */
@@ -111,7 +138,9 @@ function makeLimiter(max, windowMs) {
   };
 }
 const loginLimited = makeLimiter(10, 15 * 60 * 1000);  // 10 intentos cada 15 min por IP
+const registerLimited = makeLimiter(5, 60 * 60 * 1000); // 5 registros por hora por IP
 const genLimited = makeLimiter(5, 10 * 60 * 1000);     // 5 generaciones cada 10 min por usuario
+const dailyLimited = makeLimiter(Number(process.env.DAILY_LIMIT || 10), 24 * 60 * 60 * 1000); // generaciones por día y usuario
 
 /* ---------- App ---------- */
 const app = express();
@@ -136,22 +165,58 @@ app.get("/panel", requireAuth, (req, res) => {
   res.sendFile(path.join(__dirname, "private", "panel.html"));
 });
 
-app.post("/api/login", (req, res) => {
-  if (loginLimited(req.ip)) {
-    return res.status(429).json({ error: "Demasiados intentos. Espera unos minutos." });
-  }
-  const email = String(req.body?.email || "").trim().toLowerCase();
-  const password = String(req.body?.password || "");
-  const expected = USERS.get(email);
-  // Se compara siempre, exista o no el correo, para no dar pistas
-  const ok = safeEqual(password, expected ?? randomBytes(8).toString("hex")) && expected !== undefined;
-  if (!ok) return res.status(401).json({ error: "Correo o contraseña incorrectos." });
-
+function setSession(req, res, email) {
   res.setHeader(
     "Set-Cookie",
     `${COOKIE}=${makeToken(email)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${MAX_AGE}${req.secure ? "; Secure" : ""}`
   );
-  res.json({ ok: true });
+}
+
+app.post("/api/register", async (req, res) => {
+  try {
+    if (!REGISTRATION_OPEN) return res.status(403).json({ error: "El registro está cerrado por ahora." });
+    if (registerLimited(req.ip)) return res.status(429).json({ error: "Demasiados registros desde aquí. Inténtalo más tarde." });
+
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const password = String(req.body?.password || "");
+    if (email.length > 254 || !EMAIL_RE.test(email)) return res.status(400).json({ error: "Escribe un correo válido." });
+    if (password.length < 8) return res.status(400).json({ error: "La contraseña debe tener al menos 8 caracteres." });
+    if (password.length > 200) return res.status(400).json({ error: "La contraseña es demasiado larga." });
+
+    const hash = await hashPassword(password);
+    const r = await db.query(
+      "INSERT INTO users (email, pass_hash) VALUES ($1, $2) ON CONFLICT (email) DO NOTHING",
+      [email, hash]
+    );
+    if (r.rowCount === 0) return res.status(409).json({ error: "Ese correo ya está registrado. Prueba a entrar." });
+
+    setSession(req, res, email);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Error interno." });
+  }
+});
+
+app.post("/api/login", async (req, res) => {
+  try {
+    if (loginLimited(req.ip)) {
+      return res.status(429).json({ error: "Demasiados intentos. Espera unos minutos." });
+    }
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const password = String(req.body?.password || "");
+    const r = await db.query("SELECT pass_hash FROM users WHERE email = $1", [email]);
+    const row = r.rows[0];
+    // Se calcula siempre el hash, exista o no el correo, para no dar pistas
+    const ok = await checkPassword(password, row ? row.pass_hash : DUMMY_HASH);
+    if (!row || !ok) return res.status(401).json({ error: "Correo o contraseña incorrectos." });
+
+    setSession(req, res, email);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Error interno." });
+  }
 });
 
 app.post("/api/logout", (req, res) => {
@@ -196,6 +261,9 @@ app.post("/api/generate/:kind", requireAuth, uploadFields, async (req, res) => {
     const def = TOOLS[req.params.kind];
     if (!def) return res.status(404).json({ error: "Herramienta no disponible." });
 
+    if (dailyLimited(req.user)) {
+      return res.status(429).json({ error: "Has alcanzado tu límite diario. Vuelve mañana." });
+    }
     if (genLimited(req.user)) {
       return res.status(429).json({ error: "Has llegado al límite. Inténtalo de nuevo en unos minutos." });
     }
@@ -268,5 +336,18 @@ app.use((err, req, res, next) => {
   console.error(err);
   res.status(500).json({ error: "Error interno." });
 });
+
+app.get("/", (req, res, next) => {
+  if (readUser(req)) return res.redirect("/panel");
+  next();
+});
+
+await db.query(`
+  CREATE TABLE IF NOT EXISTS users (
+    email TEXT PRIMARY KEY,
+    pass_hash TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )
+`);
 
 app.listen(PORT, () => console.log(`Listo en http://localhost:${PORT}`));
