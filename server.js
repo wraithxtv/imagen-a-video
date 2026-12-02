@@ -430,17 +430,26 @@ function apiMessage(status, data) {
 }
 
 // Sube una imagen a ZenCreator y devuelve su asset_id.
+// La documentación pública no aclara el valor exacto de "media_type", así que se prueba
+// primero "image" y, si la validación falla, el tipo MIME completo (p. ej. image/png).
 async function uploadAsset(file) {
-  const form = new FormData();
-  form.append("media_type", "image");
-  form.append("file", new Blob([file.buffer], { type: file.mimetype }), file.originalname || "image");
-  const r = await zen("/assets", { method: "POST", body: form });
-  const id = r.data?.asset_id || r.data?.id;
-  if (!r.ok || !id) {
-    console.error("Error al subir imagen:", r.status, JSON.stringify(r.data));
-    throw new UserError(apiMessage(r.status, r.data));
+  const ext = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp" }[file.mimetype] || "png";
+  const base = String(file.originalname || "image").replace(/[^\w.-]/g, "_");
+  const filename = /\.[A-Za-z0-9]+$/.test(base) ? base : `${base}.${ext}`;
+
+  let last;
+  for (const mediaType of ["image", file.mimetype]) {
+    const form = new FormData();
+    form.append("media_type", mediaType);
+    form.append("file", new Blob([file.buffer], { type: file.mimetype }), filename);
+    const r = await zen("/assets", { method: "POST", body: form });
+    const id = r.data?.asset_id || r.data?.id;
+    if (r.ok && id) return id;
+    last = r;
+    console.error(`Error al subir imagen (media_type=${mediaType}):`, r.status, JSON.stringify(r.data));
+    if (r.status !== 422 && r.status !== 400) break; // otros errores no se arreglan cambiando el campo
   }
-  return id;
+  throw new UserError(apiMessage(last.status, last.data));
 }
 
 // Busca la primera URL http(s) dentro del resultado, dando prioridad a campos "url".
