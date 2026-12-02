@@ -36,8 +36,8 @@
     </div>
 
     <section class="glass-card auth-card">
-      <h2>Bienvenido de nuevo</h2>
-      <p>Accede con tu correo y tu contraseña.</p>
+      <h2 id="title">Bienvenido de nuevo</h2>
+      <p id="sub">Accede con tu correo y tu contraseña.</p>
       <form id="loginForm" class="auth-form" novalidate>
         <div>
           <label class="l" for="email">Correo</label>
@@ -46,13 +46,16 @@
         <div>
           <label class="l" for="password">Contraseña</label>
           <div class="pw">
-            <input class="txt" id="password" name="password" type="password" autocomplete="current-password" placeholder="Tu contraseña" required>
+            <input class="txt" id="password" name="password" type="password" autocomplete="current-password" placeholder="Tu contraseña (mín. 8 caracteres)" required>
             <button type="button" id="toggle" aria-controls="password">Mostrar</button>
           </div>
         </div>
         <button class="go" id="go" type="submit">Entrar</button>
         <p id="msg" class="form-msg" role="status" aria-live="polite"></p>
       </form>
+      <p style="margin-top:14px;text-align:center">
+        <a href="#" id="switch" style="color:inherit;text-decoration:underline">¿No tienes cuenta? Regístrate</a>
+      </p>
     </section>
   </div>
 </main>
@@ -67,6 +70,19 @@ $("toggle").addEventListener("click", () => {
   $("toggle").textContent = show ? "Ocultar" : "Mostrar";
 });
 
+let mode = "login";
+$("switch").addEventListener("click", (ev) => {
+  ev.preventDefault();
+  mode = mode === "login" ? "register" : "login";
+  const reg = mode === "register";
+  $("title").textContent = reg ? "Crea tu cuenta" : "Bienvenido de nuevo";
+  $("sub").textContent = reg ? "Regístrate con tu correo y una contraseña." : "Accede con tu correo y tu contraseña.";
+  $("go").textContent = reg ? "Crear cuenta" : "Entrar";
+  $("switch").textContent = reg ? "¿Ya tienes cuenta? Entra" : "¿No tienes cuenta? Regístrate";
+  $("password").autocomplete = reg ? "new-password" : "current-password";
+  say("", false);
+});
+
 $("loginForm").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const email = $("email").value.trim();
@@ -74,15 +90,15 @@ $("loginForm").addEventListener("submit", async (ev) => {
   if (!email || !password) return say("Escribe tu correo y tu contraseña.", true);
 
   $("go").disabled = true;
-  say("Entrando…", false);
+  say(mode === "register" ? "Creando tu cuenta…" : "Entrando…", false);
   try {
-    const res = await fetch("/api/login", {
+    const res = await fetch(mode === "register" ? "/api/register" : "/api/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email, password }),
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || "No se pudo entrar.");
+    if (!res.ok) throw new Error(data.error || (mode === "register" ? "No se pudo crear la cuenta." : "No se pudo entrar."));
     location.href = "/panel";
   } catch (err) {
     say(err.message, true);
