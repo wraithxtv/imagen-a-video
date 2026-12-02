@@ -337,6 +337,12 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: "Error interno." });
 });
 
+// TEMPORAL: lista las herramientas de ZenCreator. Borrar cuando todo funcione.
+app.get("/api/tools", requireAuth, async (req, res) => {
+  const r = await zen("/tools");
+  res.status(r.status).json(r.data);
+});
+
 app.get("/", (req, res, next) => {
   if (readUser(req)) return res.redirect("/panel");
   next();
