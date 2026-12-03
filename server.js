@@ -1,5 +1,7 @@
 import express from "express";
 import multer from "multer";
+import pg from "pg";
+import bcrypt from "bcryptjs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID, randomBytes, createHmac, createHash, timingSafeEqual } from "node:crypto";
@@ -73,16 +75,40 @@ const DONE = ["completed", "succeeded", "success", "done", "ready", "finished"];
 const FAILED = ["failed", "error", "errored", "cancelled", "canceled"];
 
 /* ---------- Cuentas y sesiones ---------- */
-// Usuarios permitidos, en la variable WRAITHX_USERS con este formato:
-//   correo1@ejemplo.com:clave1,correo2@ejemplo.com:clave2
-// (la clave no puede llevar comas)
+// Usuarios: se leen de la base de datos Neon (tabla USERS_TABLE, por defecto "users",
+// con columnas "email" y "password"). La contraseña puede estar en texto normal o con bcrypt ($2...).
+// Opcional: la variable WRAITHX_USERS (correo:clave,correo:clave) sigue funcionando como acceso de reserva.
 const USERS = new Map();
 for (const entry of (process.env.WRAITHX_USERS || "").split(",")) {
   const i = entry.indexOf(":");
   if (i < 1) continue;
   USERS.set(entry.slice(0, i).trim().toLowerCase(), entry.slice(i + 1).trim());
 }
-if (USERS.size === 0) console.warn("Aviso: WRAITHX_USERS está vacía, nadie podrá entrar al panel.");
+
+const ADMINS = new Set((process.env.ADMIN_EMAILS || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean));
+if (ADMINS.size === 0) console.warn("Aviso: falta ADMIN_EMAILS. Solo los usuarios de WRAITHX_USERS serán admin.");
+
+const USERS_TABLE = process.env.USERS_TABLE || "users";
+if (!/^[a-z_][a-z0-9_]*$/i.test(USERS_TABLE)) {
+  console.error("USERS_TABLE no es un nombre de tabla válido.");
+  process.exit(1);
+}
+const pool = process.env.DATABASE_URL
+  ? new pg.Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false }, max: 5 })
+  : null;
+if (!pool && USERS.size === 0) console.warn("Aviso: no hay DATABASE_URL ni WRAITHX_USERS, nadie podrá entrar al panel.");
+
+// Devuelve true si el correo y la contraseña son correctos
+async function checkLogin(email, password) {
+  const reserve = USERS.get(email);
+  if (reserve !== undefined && safeEqual(password, reserve)) return true;
+  if (!pool) return false;
+  const r = await pool.query(`SELECT password FROM ${USERS_TABLE} WHERE lower(email) = $1 LIMIT 1`, [email]);
+  const stored = r.rows[0]?.password;
+  if (!stored) return false;
+  if (/^\$2[aby]\$/.test(stored)) return bcrypt.compare(password, stored);
+  return safeEqual(password, stored);
+}
 
 const SECRET = process.env.SESSION_SECRET || randomBytes(32).toString("hex");
 if (!process.env.SESSION_SECRET) {
@@ -110,7 +136,7 @@ function readUser(req) {
   if (sig.length !== expected.length || !timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
   try {
     const d = JSON.parse(Buffer.from(payload, "base64url").toString());
-    if (d.x < Date.now() || !USERS.has(d.e)) return null;
+    if (d.x < Date.now() || typeof d.e !== "string") return null;
     return d.e;
   } catch {
     return null;
@@ -121,7 +147,7 @@ function readUser(req) {
 function identify(req, res, next) {
   const email = readUser(req);
   req.user = email;
-  req.admin = Boolean(email);
+  req.admin = Boolean(email) && (ADMINS.has(email) || USERS.has(email));
   req.who = email ? `u:${email}` : `ip:${req.ip}`;
   next();
 }
@@ -210,15 +236,19 @@ app.get("/panel", (req, res) => {
   res.sendFile(path.join(__dirname, "private", "panel.html"));
 });
 
-app.post("/api/login", (req, res) => {
+app.post("/api/login", async (req, res) => {
   if (loginLimited(req.ip)) {
     return res.status(429).json({ error: "Demasiados intentos. Espera unos minutos." });
   }
   const email = String(req.body?.email || "").trim().toLowerCase();
   const password = String(req.body?.password || "");
-  const expected = USERS.get(email);
-  // Se compara siempre, exista o no el correo, para no dar pistas
-  const ok = safeEqual(password, expected ?? randomBytes(8).toString("hex")) && expected !== undefined;
+  let ok = false;
+  try {
+    ok = email.length > 0 && (await checkLogin(email, password));
+  } catch (e) {
+    console.error("Error al comprobar el login:", e.message);
+    return res.status(500).json({ error: "No se pudo conectar con la base de datos." });
+  }
   if (!ok) return res.status(401).json({ error: "Correo o contraseña incorrectos." });
 
   res.setHeader(
