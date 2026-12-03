@@ -223,3 +223,11 @@ main, .footer { position: relative; z-index: 1; }
 .auth-intro li::before { content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--c, var(--cyan)); box-shadow: 0 0 12px var(--c, var(--cyan)); flex: none; }
 .txt:focus-visible, textarea:focus-visible { border-color: var(--cyan); box-shadow: 0 0 0 3px rgba(101,217,255,.18); outline: none; }
 .auth-intro .eyebrow { background: rgba(140,109,255,.12); border-color: rgba(140,109,255,.4); color: #c9b9ff; }
+
+/* Desplegable de duración */
+select.txt { appearance: auto; color-scheme: dark; }
+select.txt option { background: #0d1423; color: #edf6ff; }
+
+.quota { margin: 0 0 1rem; padding: .6rem .9rem; border-radius: 12px; font-size: .9rem; color: var(--green);
+  background: rgba(66,245,180,.08); border: 1px solid rgba(66,245,180,.25); }
+.quota:empty { display: none; }

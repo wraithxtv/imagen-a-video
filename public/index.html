@@ -9,6 +9,13 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/style.css">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#060b14">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="wraithx.ai">
+<link rel="icon" type="image/png" href="/icons/icon-192.png">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
 </head>
 <body>
 <div class="bg-orb orb-one"></div>
@@ -21,7 +28,8 @@
     <nav class="nav-links">
       <a href="#features">Funciones</a>
       <a href="#workflow">Flujo</a>
-      <a href="/login" class="nav-btn">Acceso privado</a>
+      <a href="/login">Acceso</a>
+      <a href="/panel" class="nav-btn">Probar gratis</a>
     </nav>
   </div>
 </header>
@@ -34,7 +42,7 @@
         <h1>Crea imágenes y vídeos con <span class="gradient-text">una IA que entiende tu visión</span></h1>
         <p>wraithx.ai convierte tus fotos en clips, crea imágenes desde una descripción y cambia caras. Todo desde el navegador, también en el móvil.</p>
         <div class="hero-actions">
-          <a href="/panel" class="button-primary">Entrar al panel</a>
+          <a href="/panel" class="button-primary">Probar gratis</a>
           <a href="#features" class="button-secondary">Ver funciones</a>
         </div>
         <div class="stats">
@@ -97,17 +105,18 @@
     <div class="container">
       <div class="cta">
         <div>
-          <h3>Acceso privado</h3>
-          <p>Panel solo para usuarios con cuenta. Entra con tu correo y tu contraseña.</p>
+          <h3>Gratis cada día</h3>
+          <p>Prueba las herramientas sin crear cuenta, con un cupo diario. ¿Tienes cuenta? Entra para usarlas sin límite diario.</p>
         </div>
-        <a href="/login" class="button-primary">Entrar</a>
+        <a href="/panel" class="button-primary">Probar gratis</a>
       </div>
     </div>
   </section>
 </main>
 
 <footer class="footer">
-  <div class="container">wraithx.ai © 2026. Usa solo imágenes sobre las que tengas permiso.</div>
+  <div class="container">wraithx.ai © 2026. Uso gratuito con límites diarios. Usa solo imágenes sobre las que tengas permiso.</div>
 </footer>
+<script>if ("serviceWorker" in navigator) { window.addEventListener("load", () => navigator.serviceWorker.register("/sw.js").catch(() => {})); }</script>
 </body>
 </html>
