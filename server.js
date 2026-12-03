@@ -201,6 +201,7 @@ const uploadFields = upload.fields([
   { name: "face", maxCount: 1 },
 ]);
 
+app.use("/api/public/v1", express.json({ limit: "12mb" }));
 app.use(express.json({ limit: "10kb" }));
 app.use(express.static(path.join(__dirname, "public"), { extensions: ["html"] }));
 
@@ -408,6 +409,154 @@ app.get("/api/status/:id", identify, async (req, res) => {
     console.error(err);
     res.status(500).json({ state: "failed", error: "Error interno." });
   }
+});
+
+/* ---------- API pública (para clientes con clave) ---------- */
+// Claves en la variable WRAITHX_API_KEYS, separadas por comas, con este formato:
+//   nombre:clave:imagenesPorDia:videosPorDia:segundosMaximos
+// Ejemplo: cliente1:wx_live_abc123def456ghi789:50:5:10
+// (la clave: solo letras, números y guion bajo; al menos 16 caracteres)
+const API_KEYS = new Map();
+for (const entry of (process.env.WRAITHX_API_KEYS || "").split(",")) {
+  const [name, key, img, vid, sec] = entry.trim().split(":");
+  if (!name || !key || key.length < 16) continue;
+  API_KEYS.set(createHash("sha256").update(key).digest("hex"), {
+    name,
+    maxSeconds: num(sec, 10),
+    limits: {
+      image: num(img, 50),
+      video: num(vid, 5),
+      faceswap: process.env.API_FACESWAP === "true" ? num(process.env.LIMIT_API_FACESWAP_DAY, 5) : 0,
+    },
+  });
+}
+const API_GLOBAL = {                         // tope diario entre todos los clientes de la API
+  image: num(process.env.GLOBAL_API_IMAGE_DAY, 500),
+  video: num(process.env.GLOBAL_API_VIDEO_DAY, 50),
+  faceswap: num(process.env.GLOBAL_API_FACESWAP_DAY, 20),
+};
+const apiLimited = makeLimiter(60, 60 * 1000); // 60 peticiones por minuto y clave
+const usedApiGlobal = (kind) => (today(), usage.get(`api|${kind}`) || 0);
+const apiError = (res, status, code, message) => res.status(status).json({ error: { code, message } });
+
+function apiAuth(req, res, next) {
+  if (PROVIDER !== "fal") return apiError(res, 501, "not_available", "La API no está disponible en este momento.");
+  const m = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization || "");
+  const entry = m && API_KEYS.get(createHash("sha256").update(m[1]).digest("hex"));
+  if (!entry) return apiError(res, 401, "invalid_api_key", "API key inválida o ausente.");
+  if (apiLimited(entry.name)) return apiError(res, 429, "rate_limited", "Demasiadas peticiones. Espera un momento.");
+  req.api = entry;
+  req.apiWho = `key:${entry.name}`;
+  next();
+}
+
+const API_TOOLS = { text_to_image: "image", image_to_video: "video", face_swap: "faceswap" };
+const validImage = (u) =>
+  typeof u === "string" && u.length <= 20_000_000 &&
+  ((u.length <= 2000 && /^https:\/\/\S+$/.test(u)) || /^data:image\/(png|jpe?g|webp);base64,/.test(u.slice(0, 40)));
+
+app.post("/api/public/v1/generations", apiAuth, async (req, res) => {
+  try {
+    const { tool, input } = req.body || {};
+    const key = API_TOOLS[tool];
+    if (!key) return apiError(res, 400, "unknown_tool", `Herramienta no válida. Usa: ${Object.keys(API_TOOLS).join(", ")}.`);
+    if (!input || typeof input !== "object") return apiError(res, 400, "invalid_input", "Falta el objeto input.");
+
+    const limit = req.api.limits[key];
+    if (limit <= 0) return apiError(res, 403, "tool_disabled", "Esta herramienta no está habilitada para tu clave.");
+
+    const prompt = String(input.prompt || "").trim().slice(0, 500);
+    let falInput;
+    if (tool === "text_to_image") {
+      if (!prompt) return apiError(res, 400, "invalid_input", "input.prompt es obligatorio.");
+      falInput = TOOLS.image.fal.build({ prompt });
+    } else if (tool === "image_to_video") {
+      if (!validImage(input.image_url)) {
+        return apiError(res, 400, "invalid_input", "input.image_url debe ser una URL https o una imagen PNG/JPG/WebP en data URL.");
+      }
+      const duration = String(input.duration ?? "5");
+      if (!["5", "10", "15", "30"].includes(duration)) {
+        return apiError(res, 400, "invalid_input", "input.duration debe ser 5, 10, 15 o 30.");
+      }
+      if (Number(duration) > req.api.maxSeconds) {
+        return apiError(res, 403, "duration_not_allowed", `Tu clave permite vídeos de hasta ${req.api.maxSeconds} segundos.`);
+      }
+      falInput = TOOLS.video.fal.build({ files: { image: input.image_url }, prompt, duration });
+    } else {
+      if (!validImage(input.source_face_url) || !validImage(input.target_image_url)) {
+        return apiError(res, 400, "invalid_input", "input.source_face_url e input.target_image_url deben ser imágenes válidas.");
+      }
+      falInput = TOOLS.faceswap.fal.build({ files: { face: input.source_face_url, target: input.target_image_url } });
+    }
+
+    if (used(req.apiWho, key) >= limit) {
+      return apiError(res, 429, "quota_exceeded", `Has usado el cupo diario de tu clave para ${tool} (${limit}).`);
+    }
+    if (usedApiGlobal(key) >= API_GLOBAL[key]) {
+      return apiError(res, 503, "capacity_reached", "La API alcanzó su capacidad de hoy. Inténtalo mañana.");
+    }
+
+    const { ok, status, data } = await fal(`https://queue.fal.run/${TOOLS[key].fal.model}`, {
+      method: "POST",
+      body: JSON.stringify(falInput),
+    });
+    const valid = (u) => typeof u === "string" && FAL_HOSTS.some((h) => u.startsWith(h));
+    if (!ok || !valid(data.status_url) || !valid(data.response_url)) {
+      console.error(`API: error al crear la generación (${tool}):`, status, JSON.stringify(data).slice(0, 800));
+      return apiError(res, 502, "provider_error", "No se pudo iniciar la generación.");
+    }
+
+    const id = `gen_${randomUUID().replace(/-/g, "")}`;
+    jobs.set(id, { who: req.apiWho, statusUrl: data.status_url, responseUrl: data.response_url, created: Date.now() });
+    usage.set(`${req.apiWho}|${key}`, used(req.apiWho, key) + 1);
+    usage.set(`api|${key}`, usedApiGlobal(key) + 1);
+    res.status(202).json({ id, tool, status: "queued" });
+  } catch (err) {
+    console.error(err);
+    apiError(res, 500, "internal_error", "Error interno.");
+  }
+});
+
+app.get("/api/public/v1/generations/:id", apiAuth, async (req, res) => {
+  try {
+    const job = jobs.get(req.params.id);
+    if (!job || job.who !== req.apiWho) return apiError(res, 404, "not_found", "No existe esa generación.");
+    if (job.result) return res.json(job.result);
+
+    const id = req.params.id;
+    const st = await fal(job.statusUrl);
+    if (!st.ok) {
+      console.error("API: error al consultar el estado:", st.status, JSON.stringify(st.data).slice(0, 800));
+      return apiError(res, 502, "provider_error", "No se pudo consultar el estado.");
+    }
+    const label = String(st.data.status || "").toUpperCase();
+    if (label === "IN_QUEUE") return res.json({ id, status: "queued" });
+    if (label !== "COMPLETED") return res.json({ id, status: "processing" });
+
+    const r = await fal(job.responseUrl);
+    if (!r.ok) {
+      console.error("API: la generación falló:", r.status, JSON.stringify(r.data).slice(0, 800));
+      job.result = { id, status: "failed", error: { code: "generation_failed", message: "La generación falló." } };
+      return res.json(job.result);
+    }
+    const media = pickFalMedia(r.data);
+    job.result = media
+      ? { id, status: "completed", output: { type: media.type, url: media.url } }
+      : { id, status: "failed", error: { code: "no_output", message: "Terminó, pero no se encontró el resultado." } };
+    res.json(job.result);
+  } catch (err) {
+    console.error(err);
+    apiError(res, 500, "internal_error", "Error interno.");
+  }
+});
+
+app.get("/api/public/v1/me", apiAuth, (req, res) => {
+  const out = {};
+  for (const kind of Object.keys(req.api.limits)) {
+    const limit = req.api.limits[kind];
+    out[kind] = { limit, used: used(req.apiWho, kind), remaining: Math.max(0, limit - used(req.apiWho, kind)) };
+  }
+  res.json({ name: req.api.name, max_video_seconds: req.api.maxSeconds, daily: out });
 });
 
 // Errores de subida (por ejemplo, imagen demasiado grande)
