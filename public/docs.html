@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>wraithx.ai | Documentación de la API</title>
+<meta name="description" content="API de wraithx.ai: crea imágenes y vídeos con IA desde tu propia aplicación.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/style.css">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#060b14">
+<link rel="icon" type="image/png" href="/icons/icon-192.png">
+</head>
+<body>
+<div class="bg-orb orb-one"></div>
+<div class="bg-orb orb-two"></div>
+
+<header class="nav">
+  <div class="container nav-inner">
+    <a class="brand" href="/"><span class="brand-mark"></span><span>wraithx.ai</span></a>
+    <nav class="nav-links">
+      <a href="/">Inicio</a>
+      <a href="/panel" class="nav-btn">Probar gratis</a>
+    </nav>
+  </div>
+</header>
+
+<main class="container docs">
+  <div>
+    <div class="eyebrow">API</div>
+    <h1>Documentación de la API</h1>
+    <p>Crea imágenes y vídeos con IA desde tu propia aplicación. Las generaciones son <strong>asíncronas</strong>: lanzas una petición, recibes un <code>id</code> y consultas su estado hasta que termina.</p>
+  </div>
+
+  <section class="glass-card">
+    <h2>Empezar</h2>
+    <p>La URL base es <code>https://wraithx.ai/api/public/v1</code> (mientras tanto, usa la dirección de la web). Las claves se entregan de forma manual: pide una al propietario del sitio. Tendrás límites diarios propios.</p>
+    <p>Todas las peticiones llevan tu clave en la cabecera <code>Authorization</code>:</p>
+    <pre><code>Authorization: Bearer wx_live_tu_clave</code></pre>
+    <p><strong>Usa la clave solo desde tu servidor.</strong> Si la pones en una página web o en una app, cualquiera podrá verla y gastar tu cupo.</p>
+  </section>
+
+  <section class="glass-card">
+    <h2>Crear una generación</h2>
+    <p><code>POST /api/public/v1/generations</code></p>
+    <div class="table-wrap"><table>
+      <tr><th>tool</th><th>input</th></tr>
+      <tr><td><code>text_to_image</code></td><td><code>prompt</code> (obligatorio, hasta 500 caracteres)</td></tr>
+      <tr><td><code>image_to_video</code></td><td><code>image_url</code> (URL https o data URL PNG/JPG/WebP, obligatorio), <code>prompt</code> (opcional), <code>duration</code> (<code>"5"</code>, <code>"10"</code>, <code>"15"</code> o <code>"30"</code>; por defecto <code>"5"</code>, limitado por tu clave)</td></tr>
+      <tr><td><code>face_swap</code></td><td><code>source_face_url</code> y <code>target_image_url</code>. Desactivado por defecto: solo con permiso expreso.</td></tr>
+    </table></div>
+    <pre><code>curl -X POST https://wraithx.ai/api/public/v1/generations \
+  -H "Authorization: Bearer wx_live_tu_clave" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "tool": "image_to_video",
+    "input": {
+      "image_url": "https://ejemplo.com/foto.jpg",
+      "prompt": "La cámara se acerca despacio",
+      "duration": "5"
+    }
+  }'</code></pre>
+    <p>Respuesta (<code>202</code>):</p>
+    <pre><code>{ "id": "gen_3f9c...", "tool": "image_to_video", "status": "queued" }</code></pre>
+  </section>
+
+  <section class="glass-card">
+    <h2>Consultar el estado</h2>
+    <p><code>GET /api/public/v1/generations/{id}</code></p>
+    <p>Repite la consulta cada 3 a 5 segundos. Los estados son <code>queued</code>, <code>processing</code>, <code>completed</code> y <code>failed</code>.</p>
+    <pre><code>{
+  "id": "gen_3f9c...",
+  "status": "completed",
+  "output": { "type": "video", "url": "https://..." }
+}</code></pre>
+    <p><strong>Descarga el resultado y guárdalo tú.</strong> Los enlaces de salida no son permanentes y las generaciones solo se pueden consultar durante una hora.</p>
+  </section>
+
+  <section class="glass-card">
+    <h2>Tu cupo</h2>
+    <p><code>GET /api/public/v1/me</code> devuelve tus límites diarios y cuánto llevas usado.</p>
+    <pre><code>{
+  "name": "cliente1",
+  "max_video_seconds": 10,
+  "daily": {
+    "image": { "limit": 50, "used": 3, "remaining": 47 },
+    "video": { "limit": 5, "used": 1, "remaining": 4 },
+    "faceswap": { "limit": 0, "used": 0, "remaining": 0 }
+  }
+}</code></pre>
+    <p>Los cupos se reinician cada día a las 00:00 UTC.</p>
+  </section>
+
+  <section class="glass-card">
+    <h2>Ejemplo completo en JavaScript</h2>
+    <pre><code>const BASE = "https://wraithx.ai/api/public/v1";
+const headers = {
+  Authorization: `Bearer ${process.env.WRAITHX_KEY}`,
+  "Content-Type": "application/json",
+};
+
+const start = await fetch(`${BASE}/generations`, {
+  method: "POST",
+  headers,
+  body: JSON.stringify({ tool: "text_to_image", input: { prompt: "Un faro al amanecer" } }),
+}).then((r) => r.json());
+
+let job;
+do {
+  await new Promise((r) => setTimeout(r, 4000));
+  job = await fetch(`${BASE}/generations/${start.id}`, { headers }).then((r) => r.json());
+} while (job.status === "queued" || job.status === "processing");
+
+console.log(job.status === "completed" ? job.output.url : job.error);</code></pre>
+  </section>
+
+  <section class="glass-card">
+    <h2>Errores</h2>
+    <p>Los errores devuelven un objeto <code>{ "error": { "code", "message" } }</code>.</p>
+    <div class="table-wrap"><table>
+      <tr><th>HTTP</th><th>code</th><th>Significado</th></tr>
+      <tr><td>400</td><td><code>unknown_tool</code>, <code>invalid_input</code></td><td>Herramienta o datos no válidos.</td></tr>
+      <tr><td>401</td><td><code>invalid_api_key</code></td><td>Clave ausente o incorrecta.</td></tr>
+      <tr><td>403</td><td><code>tool_disabled</code>, <code>duration_not_allowed</code></td><td>Tu clave no tiene esa herramienta o esa duración.</td></tr>
+      <tr><td>404</td><td><code>not_found</code></td><td>La generación no existe o ya caducó.</td></tr>
+      <tr><td>429</td><td><code>quota_exceeded</code>, <code>rate_limited</code></td><td>Cupo diario agotado o demasiadas peticiones (máximo 60 por minuto).</td></tr>
+      <tr><td>502, 503</td><td><code>provider_error</code>, <code>capacity_reached</code></td><td>Fallo del proveedor o capacidad diaria agotada.</td></tr>
+    </table></div>
+  </section>
+
+  <section class="glass-card">
+    <h2>Uso permitido</h2>
+    <p>Usa solo imágenes sobre las que tengas permiso y no generes contenido que suplante, engañe o dañe a otras personas. Podemos suspender una clave que incumpla estas normas.</p>
+  </section>
+</main>
+
+<footer class="footer">
+  <div class="container">wraithx.ai © 2026</div>
+</footer>
+<script>if ("serviceWorker" in navigator) { window.addEventListener("load", () => navigator.serviceWorker.register("/sw.js").catch(() => {})); }</script>
+</body>
+</html>
