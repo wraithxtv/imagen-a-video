@@ -9,27 +9,27 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/style.css">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#060b14">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="wraithx.ai">
+<link rel="icon" type="image/png" href="/icons/icon-192.png">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
 </head>
 <body>
 <header class="nav">
   <div class="container nav-inner">
     <a class="brand" href="/"><span class="brand-mark"></span><span>wraithx.ai</span></a>
     <div class="nav-links">
-      <span class="who" id="credits"></span>
       <span class="who" id="who"></span>
-      <button class="nav-btn" id="buy" type="button" hidden>Comprar créditos</button>
-      <button class="nav-btn" id="logout" type="button">Cerrar sesión</button>
+      <a class="nav-btn" id="loginLink" href="/login">Acceso</a>
+      <button class="nav-btn" id="logout" type="button" hidden>Cerrar sesión</button>
     </div>
   </div>
 </header>
 
 <main class="container panel-wrap">
-  <div class="glass-card" id="packsBox" hidden style="margin-bottom:16px;padding:16px">
-    <strong>Comprar créditos</strong>
-    <p class="sub" id="packsSub" style="margin:6px 0 12px"></p>
-    <div id="packs" style="display:flex;gap:8px;flex-wrap:wrap"></div>
-  </div>
-
   <div class="glass-card topbar">
     <div>
       <h1>Panel</h1>
@@ -40,6 +40,7 @@
   <div class="studio-grid">
     <section class="panel-card">
       <h2>Herramientas</h2>
+      <p class="quota" id="quota" aria-live="polite"></p>
       <div class="tabs" role="tablist" aria-label="Herramientas">
           <button class="tab" role="tab" data-tool="video" aria-selected="true">Imagen a vídeo</button>
           <button class="tab" role="tab" data-tool="image" aria-selected="false">Crear imagen</button>
@@ -76,12 +77,17 @@
             <span>Tengo permiso de las personas que salen en estas fotos y no voy a usar el resultado para engañar ni dañar a nadie.</span>
           </label>
 
-          <div class="field" data-for="video">
-            <label class="l" for="duration">Duración</label>
-            <select class="txt" id="duration" name="duration" style="width:100%"></select>
-          </div>
+                  <div class="field" data-for="video">
+          <label class="l" for="duration">Duración del vídeo</label>
+          <select class="txt" id="duration" name="duration">
+            <option value="5">5 segundos (prueba rápida)</option>
+            <option value="10">10 segundos</option>
+            <option value="15">15 segundos</option>
+            <option value="30">30 segundos (tarda más y cuesta más)</option>
+          </select>
+        </div>
 
-          <div class="field" data-for="video image">
+        <div class="field" data-for="video image">
             <label class="l" for="prompt" id="promptLabel">Qué debe pasar en el vídeo (opcional)</label>
             <textarea id="prompt" name="prompt" maxlength="500"></textarea>
           </div>
@@ -103,7 +109,7 @@
 </main>
 
 <footer class="footer">
-  <div class="container">wraithx.ai © 2026. Usa solo imágenes sobre las que tengas permiso.</div>
+  <div class="container">wraithx.ai © 2026. Uso gratuito con límites diarios. Usa solo imágenes sobre las que tengas permiso.</div>
 </footer>
 
 <script>
@@ -112,7 +118,7 @@ const form = $("form");
 let tool = "video";
 
 const CONFIG = {
-  video:    { button: "Crear vídeo",  label: "Qué debe pasar en el vídeo (opcional). El sonido se crea solo.", ph: "La cámara se acerca despacio mientras el humo se mueve al fondo", wait: "Creando el vídeo. Suele tardar entre 1 y 3 minutos." },
+  video:    { button: "Crear vídeo",  label: "Qué debe pasar en el vídeo (opcional)", ph: "La cámara se acerca despacio mientras el humo se mueve al fondo", wait: "Creando el vídeo. Puede tardar varios minutos, sobre todo si es largo. No cierres la página." },
   image:    { button: "Crear imagen", label: "Describe la imagen",                     ph: "Retrato de estudio, luz dorada, fondo desenfocado",                wait: "Creando la imagen. Suele tardar unos segundos." },
   faceswap: { button: "Cambiar cara", label: "",                                       ph: "",                                                                 wait: "Cambiando la cara. Puede tardar un minuto." },
 };
@@ -130,7 +136,7 @@ function selectTool(next) {
     el.hidden = !el.dataset.for.split(" ").includes(next);
   });
   const c = CONFIG[next];
-  refreshButton();
+  $("go").textContent = c.button;
   $("promptLabel").textContent = c.label;
   $("prompt").placeholder = c.ph;
   setMsg("");
@@ -158,85 +164,40 @@ form.querySelectorAll(".drop").forEach((drop) => {
   });
 });
 
-// Si la sesión terminó, vuelve a la pantalla de acceso
+// Llamadas a la API
 async function api(url, options) {
-  const res = await fetch(url, options);
-  if (res.status === 401) { location.href = "/login"; throw new Error("Tu sesión terminó. Entra de nuevo."); }
-  return res;
+  return fetch(url, options);
 }
 
 $("logout").addEventListener("click", async () => {
   await fetch("/api/logout", { method: "POST" });
-  location.href = "/";
+  location.reload();
 });
 
-let me = null;
-function currentCost() {
-  if (!me) return null;
-  if (tool === "video") return me.videoOptions.find((o) => String(o.key) === $("duration").value) || null;
-  return { cost: me.costs[tool], freeOk: true };
-}
-function costLabel() {
-  if (!me || me.admin) return "";
-  const c = currentCost();
-  if (!c) return "";
-  if (me.free && c.freeOk) return " (gratis)";
-  return ` (${c.cost} créditos)`;
-}
-function refreshButton() { $("go").textContent = CONFIG[tool].button + costLabel(); }
+// Cupo gratuito del día
+async function loadQuota() {
+  let q;
+  try { q = await (await fetch("/api/quota")).json(); } catch { return; }
 
-async function loadMe() {
-  try {
-    const r = await fetch("/api/me");
-    if (!r.ok) return;
-    me = await r.json();
-    const sel = $("duration");
-    if (sel.options.length === 0) {
-      for (const o of me.videoOptions) sel.add(new Option(`${o.seconds} segundos`, o.key));
-    }
-    $("who").textContent = me.email;
-    if (me.admin && !$("adminLink")) {
-      const a = document.createElement("a");
-      a.id = "adminLink"; a.href = "/admin"; a.className = "nav-btn"; a.textContent = "Admin";
-      $("logout").before(a);
-    }
-    $("credits").textContent = me.admin ? "Admin" : (me.free ? "1ª generación gratis · " : "") + me.credits + " créditos";
-    $("buy").hidden = !me.canBuy;
-    refreshButton();
-  } catch {}
-}
+  $("who").textContent = q.admin ? q.email : "";
+  $("logout").hidden = !q.admin;
+  $("loginLink").hidden = q.admin;
 
-function showPacks() {
-  if (!me || !me.canBuy) { setMsg("Te has quedado sin créditos. Los pagos aún no están activados.", true); return; }
-  const box = $("packs");
-  box.innerHTML = "";
-  $("packsSub").textContent = "Elige un paquete. Pagas una sola vez y los créditos se añaden al momento.";
-  for (const [id, p] of Object.entries(me.packs)) {
-    const b = document.createElement("button");
-    b.type = "button"; b.className = "nav-btn";
-    b.textContent = `${p.credits} créditos · ${(p.cents / 100).toFixed(2)} ${me.currency.toUpperCase()}`;
-    b.addEventListener("click", async () => {
-      b.disabled = true;
-      try {
-        const res = await api("/api/checkout", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pack: id }) });
-        const d = await res.json().catch(() => ({}));
-        if (!res.ok || !d.url) throw new Error(d.error || "No se pudo abrir el pago.");
-        location.href = d.url;
-      } catch (err) { setMsg(err.message, true); b.disabled = false; }
-    });
-    box.appendChild(b);
+  // Herramientas que no están en el acceso gratuito
+  document.querySelector('.tab[data-tool="faceswap"]').hidden = !q.enabled.faceswap;
+  if (!q.enabled.faceswap && tool === "faceswap") selectTool("video");
+
+  // Duraciones permitidas
+  [...$("duration").options].forEach((o) => { o.hidden = o.disabled = Number(o.value) > q.maxDuration; });
+  if (Number($("duration").value) > q.maxDuration) $("duration").value = "5";
+
+  if (q.admin) {
+    $("quota").textContent = "Cuenta privada: sin límite diario.";
+  } else {
+    const r = q.remaining;
+    const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+    $("quota").textContent = `Hoy te quedan ${plural(r.image, "imagen", "imágenes")} y ${plural(r.video, "vídeo", "vídeos")} gratis.`;
   }
-  $("packsBox").hidden = false;
-  $("packsBox").scrollIntoView({ behavior: "smooth", block: "start" });
-}
-$("buy").addEventListener("click", showPacks);
-$("duration").addEventListener("change", refreshButton);
-
-loadMe();
-if (new URLSearchParams(location.search).get("paid")) {
-  history.replaceState(null, "", "/panel");
-  setTimeout(() => setMsg("Pago recibido. Tus créditos aparecerán en unos segundos."), 0);
-  setTimeout(loadMe, 3000); setTimeout(loadMe, 8000);
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -255,7 +216,6 @@ form.addEventListener("submit", async (ev) => {
   const prompt = $("prompt").value.trim();
   if (tool === "image" && !prompt) return setMsg("Escribe una descripción.", true);
   if (tool !== "faceswap") body.append("prompt", prompt);
-  const long = tool === "video" && $("duration").value === "30";
   if (tool === "video") body.append("duration", $("duration").value);
   if (tool === "faceswap") {
     if (!form.elements.consent.checked) return setMsg("Confirma que tienes permiso para usar esas caras.", true);
@@ -270,12 +230,11 @@ form.addEventListener("submit", async (ev) => {
   try {
     const res = await api(`/api/generate/${tool}`, { method: "POST", body });
     const data = await res.json().catch(() => ({}));
-    if (res.status === 402) { showPacks(); }
     if (!res.ok) throw new Error(data.error || "No se pudo iniciar la generación.");
 
-    setMsg(long ? "Creando un vídeo de 30 segundos. Puede tardar varios minutos: no cierres esta página." : CONFIG[tool].wait);
+    setMsg(CONFIG[tool].wait);
     const started = Date.now();
-    while (Date.now() - started < (long ? 20 : 6) * 60 * 1000) {
+    while (Date.now() - started < 12 * 60 * 1000) {
       await sleep(4000);
       const s = await (await api(`/api/status/${encodeURIComponent(data.id)}`)).json();
       if (s.state === "done") {
@@ -283,31 +242,31 @@ form.addEventListener("submit", async (ev) => {
         let el;
         if (s.type === "video") {
           el = document.createElement("video");
-          Object.assign(el, { src: s.url, controls: true, autoplay: true, loop: false, muted: false, playsInline: true });
+          Object.assign(el, { src: s.url, controls: true, autoplay: true, loop: true, muted: true, playsInline: true });
         } else {
           el = document.createElement("img");
           el.src = s.url; el.alt = "Resultado";
         }
         $("screen").appendChild(el);
-        if (s.type === "video") el.play().catch(() => setMsg("Listo. Toca ▶ para ver el vídeo con sonido."));
         $("dl").href = s.url; $("dl").style.display = "inline-block";
         setMsg("Listo.");
-        loadMe();
+        loadQuota();
         return;
       }
-      if (s.state === "failed") { loadMe(); throw new Error(s.error || "La generación falló."); }
+      if (s.state === "failed") throw new Error(s.error || "La generación falló.");
     }
     throw new Error("Está tardando más de lo normal. Inténtalo de nuevo en un rato.");
   } catch (err) {
     setMsg(err.message, true);
   } finally {
-    loadMe();
     $("go").disabled = false;
     $("frame").classList.remove("working");
   }
 });
 
 selectTool("video");
+loadQuota();
 </script>
+<script>if ("serviceWorker" in navigator) { window.addEventListener("load", () => navigator.serviceWorker.register("/sw.js").catch(() => {})); }</script>
 </body>
 </html>
