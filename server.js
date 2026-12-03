@@ -98,13 +98,39 @@ const pool = process.env.DATABASE_URL
   : null;
 if (!pool && USERS.size === 0) console.warn("Aviso: no hay DATABASE_URL ni WRAITHX_USERS, nadie podrá entrar al panel.");
 
+// Busca solo las columnas de correo y contraseña de la tabla (se puede forzar con
+// USERS_EMAIL_COLUMN y USERS_PASSWORD_COLUMN si tienen un nombre raro).
+const EMAIL_COLS = ["email", "correo", "mail", "e_mail", "username", "user_email"];
+const PASS_COLS = ["password", "password_hash", "passwordhash", "pass_hash", "passwd", "pass", "hash", "contrasena", "contraseña", "clave"];
+let cols = null;
+async function findColumns() {
+  if (cols) return cols;
+  const r = await pool.query(
+    "SELECT column_name FROM information_schema.columns WHERE table_name = $1 AND table_schema = ANY (current_schemas(false))",
+    [USERS_TABLE]
+  );
+  const names = r.rows.map((x) => x.column_name);
+  const pick = (forced, list) => forced || list.find((c) => names.includes(c));
+  const email = pick(process.env.USERS_EMAIL_COLUMN, EMAIL_COLS);
+  const password = pick(process.env.USERS_PASSWORD_COLUMN, PASS_COLS);
+  const safe = (c) => typeof c === "string" && /^[\p{L}0-9_]+$/u.test(c);
+  if (!safe(email) || !safe(password)) {
+    console.error(`No encuentro las columnas de correo/contraseña en la tabla "${USERS_TABLE}". Columnas que tiene: ${names.join(", ") || "(la tabla no existe)"}`);
+    throw new Error("columnas no encontradas");
+  }
+  console.log(`Login con la tabla "${USERS_TABLE}": correo=${email}, contraseña=${password}`);
+  cols = { email, password };
+  return cols;
+}
+
 // Devuelve true si el correo y la contraseña son correctos
 async function checkLogin(email, password) {
   const reserve = USERS.get(email);
   if (reserve !== undefined && safeEqual(password, reserve)) return true;
   if (!pool) return false;
-  const r = await pool.query(`SELECT password FROM ${USERS_TABLE} WHERE lower(email) = $1 LIMIT 1`, [email]);
-  const stored = r.rows[0]?.password;
+  const c = await findColumns();
+  const r = await pool.query(`SELECT "${c.password}" AS pw FROM "${USERS_TABLE}" WHERE lower("${c.email}"::text) = $1 LIMIT 1`, [email]);
+  const stored = r.rows[0]?.pw;
   if (!stored) return false;
   if (/^\$2[aby]\$/.test(stored)) return bcrypt.compare(password, stored);
   return safeEqual(password, stored);
