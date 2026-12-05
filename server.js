@@ -8,60 +8,43 @@ import pg from "pg";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-const WIRO_BASE = process.env.WIRO_API_BASE || "https://api.wiro.ai/v1";
-const API_KEY = process.env.WIRO_API_KEY;
-// Solo si tu proyecto de Wiro usa autenticación con firma (te dan clave y secreto):
-const API_SECRET = process.env.WIRO_API_SECRET || "";
 const PORT = process.env.PORT || 3000;
+
+// Seedance API (seedanceapi.org): Seedance 2.5 / 2.5 Flash. Clave en https://seedanceapi.org/dashboard/api-keys
+const SEEDANCE_BASE = process.env.SEEDANCE_API_BASE || "https://seedanceapi.org/v3";
+const SEEDANCE_KEY = process.env.SEEDANCE_API_KEY;
 
 // Los vídeos se generan con sonido. Este texto se añade al prompt para que el audio
 // suene real (ambiente, efectos y voces naturales), sin música de fondo.
 const AUDIO_HINT = "Include realistic, synchronized sound as if recorded live on location: natural ambient noise, sound effects that match every action and, if people speak or react, natural voices. No background music.";
 const withAudio = (prompt) => `${prompt ? prompt.replace(/[.\s]+$/, "") + ". " : ""}${AUDIO_HINT}`;
 
-// Herramientas = modelos de Wiro. El "slug" (propietario/modelo) se puede cambiar con
-// variables de entorno sin tocar el código. cost = créditos de TU web.
-//  - video:    Seedance 2.5 (4–30 s, con audio sincronizado, parte de una imagen)
-//  - image:    Nano Banana (texto → imagen)
-//  - faceswap: desactivado hasta comprobar los campos del modelo (ver WIRO_FACESWAP_ENABLED)
+// Herramientas. cost = créditos de TU web.
+//  - video: Seedance 2.5 Flash (4–30 s, con audio sincronizado, parte de una imagen como primer fotograma)
 const TOOLS = {
   video: {
-    model: () => process.env.WIRO_VIDEO_MODEL || "bytedance/seedance-2-5",
+    model: () => process.env.SEEDANCE_MODEL || "seedance-2.5-flash", // o "seedance-2.5"
     files: ["image"],
-    discoverImageParam: true, // el nombre del campo de la imagen se lee del propio modelo
     defaultOption: "5",
     options: {
       "5":  { seconds: 5,  resolution: "720p", cost: 10, freeOk: true },
       "30": { seconds: 30, resolution: "480p", cost: 50, freeOk: false },
     },
-    build: ({ prompt, opt }) => ({
+    // imageUrl = dirección pública de la imagen subida (la API solo acepta URLs)
+    build: ({ prompt, opt, imageUrl, model }) => ({
+      model,
       prompt: withAudio(prompt),
+      first_frame_url: imageUrl,
+      aspect_ratio: "adaptive",
       resolution: opt.resolution,
-      duration: String(opt.seconds),
-      generateAudio: "true",
+      duration: opt.seconds,
+      generate_audio: true,
     }),
-  },
-  image: {
-    model: () => process.env.WIRO_IMAGE_MODEL || "google/nano-banana",
-    files: [],
-    needsPrompt: true,
-    cost: 1,
-    freeOk: true,
-    build: ({ prompt }) => ({ prompt, aspectRatio: "1:1" }),
-  },
-  faceswap: {
-    model: () => process.env.WIRO_FACESWAP_MODEL || "wiro/face-swap",
-    disabled: process.env.WIRO_FACESWAP_ENABLED !== "true",
-    files: ["target", "face"],
-    needsConsent: true,
-    cost: 3,
-    freeOk: true,
-    build: () => ({}),
   },
 };
 
-if (!API_KEY) {
-  console.error("Falta WIRO_API_KEY. Añádela en las variables de entorno.");
+if (!SEEDANCE_KEY) {
+  console.error("Falta SEEDANCE_API_KEY. Añádela en las variables de entorno.");
   process.exit(1);
 }
 
@@ -88,7 +71,7 @@ const STRIPE_KEY = process.env.STRIPE_SECRET_KEY || "";
 const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET || "";
 const CURRENCY = (process.env.CURRENCY || "eur").toLowerCase();
 // Paquetes a la venta. cents = precio en céntimos. ⚠ Ajusta los precios para que te den margen:
-// mira cuánto te cuesta a ti cada crédito o dólar de Wiro y cuántos gasta cada herramienta.
+// mira cuánto te cuesta a ti cada crédito o dólar de Seedance y cuántos gasta cada herramienta.
 const PACKS = {
   small:  { credits: 20,  cents: 500,  name: "20 créditos" },
   medium: { credits: 60,  cents: 1200, name: "60 créditos" },
@@ -226,11 +209,7 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 8 * 1024 * 1024 }, // 8 MB por imagen
 });
-const uploadFields = upload.fields([
-  { name: "image", maxCount: 1 },
-  { name: "target", maxCount: 1 },
-  { name: "face", maxCount: 1 },
-]);
+const uploadFields = upload.fields([{ name: "image", maxCount: 1 }]);
 
 // Webhook de Stripe: necesita el cuerpo sin procesar, por eso va antes de express.json()
 app.post("/api/stripe-webhook", express.raw({ type: "*/*", limit: "1mb" }), async (req, res) => {
@@ -397,33 +376,51 @@ app.post("/api/checkout", requireAuth, async (req, res) => {
   }
 });
 
-/* ---------- Wiro ---------- */
-// Llamada a la API de Wiro. Con "form" envía multipart (archivos); con "json", JSON.
-async function wiro(pathname, { json, form } = {}) {
-  const headers = { "x-api-key": API_KEY };
-  if (API_SECRET) {
-    const nonce = String(Math.floor(Date.now() / 1000));
-    headers["x-nonce"] = nonce;
-    headers["x-signature"] = createHmac("sha256", API_KEY).update(API_SECRET + nonce).digest("hex");
-  }
-  let body;
-  if (form) body = form;
-  else { headers["Content-Type"] = "application/json"; body = JSON.stringify(json || {}); }
-
-  const res = await fetch(`${WIRO_BASE}${pathname}`, { method: "POST", headers, body });
+/* ---------- Seedance API ---------- */
+// Llamada a la API (JSON; bearer token). La respuesta trae { code, message, data }.
+async function seedance(method, pathname, json) {
+  const res = await fetch(`${SEEDANCE_BASE}${pathname}`, {
+    method,
+    headers: { Authorization: `Bearer ${SEEDANCE_KEY}`, "Content-Type": "application/json" },
+    body: json ? JSON.stringify(json) : undefined,
+  });
   const text = await res.text();
   let data;
   try { data = JSON.parse(text); } catch { data = { raw: text }; }
-  return { ok: res.ok && data.result !== false, status: res.status, data };
+  return { ok: res.ok && (data.code === undefined || data.code === 200), status: res.status, data };
 }
+
+// La API solo acepta imágenes por URL. Guardamos la imagen subida unos minutos en memoria y
+// la servimos en una dirección pública con un nombre imposible de adivinar.
+const tmpImages = new Map();
+const TMP_IMAGE_TTL = 30 * 60 * 1000;
+function storeTempImage(file) {
+  const now = Date.now();
+  for (const [k, v] of tmpImages) if (v.expires < now) tmpImages.delete(k);
+  const ext = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp" }[file.mimetype] || "png";
+  const name = `${randomBytes(24).toString("hex")}.${ext}`;
+  tmpImages.set(name, { buffer: file.buffer, mimetype: file.mimetype, expires: now + TMP_IMAGE_TTL });
+  return name;
+}
+app.get("/tmp-img/:name", (req, res) => {
+  const img = tmpImages.get(req.params.name);
+  if (!img || img.expires < Date.now()) return res.status(404).end();
+  res.setHeader("Content-Type", img.mimetype);
+  res.setHeader("Cache-Control", "private, max-age=600");
+  res.send(img.buffer);
+});
 
 class UserError extends Error {}
 
-// Mensaje seguro para el usuario según el error de Wiro (el detalle completo va a los logs).
+// Mensaje seguro para el usuario según el error de la API de vídeo (el detalle completo va a los logs).
 function apiMessage(status, data) {
-  const errs = Array.isArray(data?.errors)
+  let errs = Array.isArray(data?.errors)
     ? data.errors.map((e) => (typeof e === "string" ? e : JSON.stringify(e))).join(" ")
     : "";
+  if (!errs) {
+    const e = data?.error ?? data?.detail ?? data?.message;
+    errs = typeof e === "string" ? e : e?.message || "";
+  }
   if (status === 402 || /balance|credit|insufficient|fund|payment/i.test(errs)) {
     return "El servicio se ha quedado sin saldo. Avisa al administrador.";
   }
@@ -431,34 +428,6 @@ function apiMessage(status, data) {
   if (status === 429) return "Hay demasiadas peticiones. Inténtalo en un minuto.";
   if (status === 400 && errs) return `No se pudo iniciar: ${errs.slice(0, 200)}`;
   return "No se pudo iniciar la generación. Inténtalo de nuevo.";
-}
-
-// Lee de /Tool/Detail cómo se llama el campo de imagen del modelo (y lo guarda en memoria).
-const paramCache = new Map();
-async function imageParamId(slug, fallback = "inputImage") {
-  if (paramCache.has(slug)) return paramCache.get(slug);
-  let id = fallback;
-  try {
-    const [owner, project] = slug.split("/");
-    const r = await wiro("/Tool/Detail", { json: { slugowner: owner, slugproject: project } });
-    const items = (r.data?.tool?.[0]?.parameters || []).flatMap((g) => g.items || []);
-    const files = items.filter((i) => /file|image/i.test(i.type || ""));
-    const prefer = ["inputImage", "firstFrameImage", "first_frame_image", "startImage", "image"];
-    const pick = prefer.map((n) => files.find((i) => i.id === n)).find(Boolean) || files[0];
-    if (pick) id = pick.id;
-    else console.error(`No encontré un campo de imagen en ${slug}. Uso "${fallback}".`);
-  } catch (err) {
-    console.error("No se pudo leer el modelo:", err);
-  }
-  paramCache.set(slug, id);
-  return id;
-}
-
-// Elige la URL del resultado entre los archivos de salida de la tarea.
-function pickOutput(outputs, kind) {
-  const list = (Array.isArray(outputs) ? outputs : []).filter((o) => typeof o?.url === "string");
-  const want = kind === "video" ? "video/" : "image/";
-  return list.find((o) => String(o.contenttype || "").startsWith(want)) || list[0] || null;
 }
 
 app.post("/api/generate/:kind", requireAuth, uploadFields, async (req, res) => {
@@ -469,10 +438,6 @@ app.post("/api/generate/:kind", requireAuth, uploadFields, async (req, res) => {
     if (def.disabled) return res.status(503).json({ error: "Esta herramienta aún no está disponible." });
 
     const prompt = String(req.body.prompt || "").trim().slice(0, 500);
-    if (def.needsPrompt && !prompt) return res.status(400).json({ error: "Escribe una descripción." });
-    if (def.needsConsent && req.body.consent !== "true") {
-      return res.status(400).json({ error: "Confirma que tienes permiso para usar esas caras." });
-    }
     const choice = resolveOption(def, req.body);
     if (!choice) return res.status(400).json({ error: "Duración no válida." });
 
@@ -501,26 +466,14 @@ app.post("/api/generate/:kind", requireAuth, uploadFields, async (req, res) => {
 
     try {
       const slug = def.model();
-      const [owner, project] = slug.split("/");
-      const params = def.build({ prompt, opt: choice.opt });
 
-      let r;
-      if (def.files.length > 0) {
-        // Con imágenes: multipart. El archivo va en el campo que el modelo espera.
-        const form = new FormData();
-        for (const [k, v] of Object.entries(params)) form.append(k, String(v));
-        for (const name of def.files) {
-          const f = uploads[name];
-          const field = def.discoverImageParam ? await imageParamId(slug) : name;
-          const ext = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp" }[f.mimetype] || "png";
-          form.append(field, new Blob([f.buffer], { type: f.mimetype }), `${name}.${ext}`);
-        }
-        r = await wiro(`/Run/${owner}/${project}`, { form });
-      } else {
-        r = await wiro(`/Run/${owner}/${project}`, { json: params });
-      }
+      // Se publica la imagen unos minutos y se le pasa su URL a la API como primer fotograma.
+      const base = process.env.PUBLIC_URL || `${req.protocol}://${req.get("host")}`;
+      const imageUrl = `${base}/tmp-img/${storeTempImage(uploads.image)}`;
+      const params = def.build({ prompt, opt: choice.opt, imageUrl, model: slug });
+      const r = await seedance("POST", "/generate", params);
+      const taskId = r.data?.data?.task_id;
 
-      const taskId = r.data?.taskid;
       if (!r.ok || !taskId) {
         console.error(`Error al iniciar la tarea (${kind}, ${slug}):`, r.status, JSON.stringify(r.data));
         throw new UserError(apiMessage(r.status, r.data));
@@ -562,84 +515,34 @@ app.get("/api/status/:id", requireAuth, async (req, res) => {
     const own = await db.query("SELECT 1 FROM generations WHERE gen_id = $1 AND email = $2", [genId, req.user]);
     if (own.rowCount === 0) return res.status(404).json({ state: "failed", error: "Generación no encontrada." });
 
-    const r = await wiro("/Task/Detail", { json: { taskid: genId } });
-    const task = r.data?.tasklist?.[0];
-    if (!r.ok || !task) {
-      console.error("Error al consultar la tarea:", r.status, JSON.stringify(r.data));
+    // Seedance API: IN_PROGRESS | SUCCESS | FAILED
+    const p = await seedance("GET", `/status?task_id=${encodeURIComponent(genId)}`);
+    const task = p.data?.data;
+    if (!p.ok || !task?.status) {
+      console.error("Error al consultar la tarea:", p.status, JSON.stringify(p.data));
       return res.status(502).json({ state: "failed", error: "No se pudo consultar el estado." });
     }
-
-    const st = String(task.status || "");
-
-    if (st === "task_cancel") {
-      await refundOnce(genId, req.user);
-      return res.json({ state: "failed", error: "La generación se canceló. Te hemos devuelto el crédito." });
-    }
-
-    if (st === "task_postprocess_end") {
-      // pexit "0" = éxito. Si falla, Wiro no cobra y nosotros devolvemos el crédito.
-      const out = String(task.pexit) === "0" ? pickOutput(task.outputs, kind) : null;
-      if (!out) {
-        console.error("Tarea terminada sin resultado:", JSON.stringify({ pexit: task.pexit, outputs: task.outputs, debugerror: task.debugerror }));
+    const st = String(task.status).toUpperCase();
+    if (st === "SUCCESS") {
+      const url = Array.isArray(task.response) ? task.response[0] : task.response;
+      if (typeof url !== "string" || !url) {
+        console.error("Tarea terminada sin resultado:", JSON.stringify(task));
         await refundOnce(genId, req.user);
         return res.json({ state: "failed", error: "La generación falló. Te hemos devuelto el crédito." });
       }
-      const type = String(out.contenttype || "").startsWith("video/") || kind === "video" ? "video" : "image";
-      return res.json({ state: "done", url: out.url, type });
+      return res.json({ state: "done", url, type: "video" });
     }
-
+    if (st === "FAILED") {
+      // La API devuelve sus créditos sola; nosotros devolvemos los de la web.
+      console.error("Tarea fallida:", JSON.stringify(task.error_message));
+      await refundOnce(genId, req.user);
+      return res.json({ state: "failed", error: "La generación falló. Te hemos devuelto el crédito." });
+    }
     res.json({ state: "working", status: st });
   } catch (err) {
     console.error(err);
     res.status(500).json({ state: "failed", error: "Error interno." });
   }
-});
-
-// Solo administradores: busca modelos de Wiro y consulta sus campos (para ajustar la configuración).
-// Solo administradores: comprueba si Wiro acepta tu clave (Tool/List puede ser público y no lo demuestra).
-app.get("/api/admin/ping", requireAuth, async (req, res) => {
-  if (!ADMINS.has(req.user)) return res.status(403).json({ error: "Solo administradores." });
-  const r = await wiro("/Task/Detail", { json: { taskid: "1" } });
-  res.json({
-    usaFirma: Boolean(API_SECRET),
-    claveConfigurada: Boolean(API_KEY),
-    longitudClave: API_KEY ? API_KEY.length : 0,
-    httpStatus: r.status,
-    respuesta: r.data,
-    lectura:
-      r.status === 401 || r.status === 403
-        ? "Wiro RECHAZA la clave o la firma: revisa WIRO_API_KEY / WIRO_API_SECRET y el tipo de proyecto."
-        : "La clave se aceptó (el error de tarea inexistente es normal).",
-  });
-});
-
-app.get("/api/admin/models", requireAuth, async (req, res) => {
-  if (!ADMINS.has(req.user)) return res.status(403).json({ error: "Solo administradores." });
-  const r = await wiro("/Tool/List", {
-    json: { search: String(req.query.search || ""), limit: "20", summary: true, hideworkflows: true },
-  });
-  if (!r.ok) return res.status(502).json({ error: "Wiro rechazó la petición", status: r.status, detail: r.data });
-  const list = (r.data?.tool || []).map((t) => ({
-    slug: `${t.cleanslugowner || t.slugowner}/${t.cleanslugproject || t.slugproject}`,
-    title: t.title,
-    categories: t.categories,
-  }));
-  res.json(list);
-});
-
-app.get("/api/admin/model", requireAuth, async (req, res) => {
-  if (!ADMINS.has(req.user)) return res.status(403).json({ error: "Solo administradores." });
-  const [owner, project] = String(req.query.slug || "").split("/");
-  if (!owner || !project) return res.status(400).json({ error: "Usa ?slug=propietario/modelo" });
-  const r = await wiro("/Tool/Detail", { json: { slugowner: owner, slugproject: project } });
-  const t = r.data?.tool?.[0];
-  if (!r.ok || !t) return res.status(502).json({ error: "Wiro rechazó la petición o el modelo no existe", status: r.status, detail: r.data });
-  res.json({
-    slug: `${owner}/${project}`,
-    title: t.title,
-    parameters: (t.parameters || []).flatMap((g) => g.items || []).map((i) => ({ id: i.id, type: i.type, required: i.required })),
-    price: t.dynamicprice,
-  });
 });
 
 // Errores de subida (por ejemplo, imagen demasiado grande)
