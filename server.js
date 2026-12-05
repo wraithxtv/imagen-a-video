@@ -590,11 +590,29 @@ app.get("/api/status/:id", requireAuth, async (req, res) => {
 });
 
 // Solo administradores: busca modelos de Wiro y consulta sus campos (para ajustar la configuración).
+// Solo administradores: comprueba si Wiro acepta tu clave (Tool/List puede ser público y no lo demuestra).
+app.get("/api/admin/ping", requireAuth, async (req, res) => {
+  if (!ADMINS.has(req.user)) return res.status(403).json({ error: "Solo administradores." });
+  const r = await wiro("/Task/Detail", { json: { taskid: "1" } });
+  res.json({
+    usaFirma: Boolean(API_SECRET),
+    claveConfigurada: Boolean(API_KEY),
+    longitudClave: API_KEY ? API_KEY.length : 0,
+    httpStatus: r.status,
+    respuesta: r.data,
+    lectura:
+      r.status === 401 || r.status === 403
+        ? "Wiro RECHAZA la clave o la firma: revisa WIRO_API_KEY / WIRO_API_SECRET y el tipo de proyecto."
+        : "La clave se aceptó (el error de tarea inexistente es normal).",
+  });
+});
+
 app.get("/api/admin/models", requireAuth, async (req, res) => {
   if (!ADMINS.has(req.user)) return res.status(403).json({ error: "Solo administradores." });
   const r = await wiro("/Tool/List", {
     json: { search: String(req.query.search || ""), limit: "20", summary: true, hideworkflows: true },
   });
+  if (!r.ok) return res.status(502).json({ error: "Wiro rechazó la petición", status: r.status, detail: r.data });
   const list = (r.data?.tool || []).map((t) => ({
     slug: `${t.cleanslugowner || t.slugowner}/${t.cleanslugproject || t.slugproject}`,
     title: t.title,
@@ -609,7 +627,7 @@ app.get("/api/admin/model", requireAuth, async (req, res) => {
   if (!owner || !project) return res.status(400).json({ error: "Usa ?slug=propietario/modelo" });
   const r = await wiro("/Tool/Detail", { json: { slugowner: owner, slugproject: project } });
   const t = r.data?.tool?.[0];
-  if (!t) return res.status(404).json({ error: "Modelo no encontrado.", detail: r.data });
+  if (!r.ok || !t) return res.status(502).json({ error: "Wiro rechazó la petición o el modelo no existe", status: r.status, detail: r.data });
   res.json({
     slug: `${owner}/${project}`,
     title: t.title,
