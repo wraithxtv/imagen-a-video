@@ -1,140 +1,156 @@
 import express from "express";
 import multer from "multer";
-import pg from "pg";
-import bcrypt from "bcryptjs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { randomUUID, randomBytes, createHmac, createHash, timingSafeEqual } from "node:crypto";
+import { randomUUID, randomBytes, createHmac, createHash, timingSafeEqual, scrypt } from "node:crypto";
+import { promisify } from "node:util";
+import pg from "pg";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-const API_BASE = process.env.ZENCREATOR_API_BASE || "https://api.zencreator.pro/api/public/v1";
-const ZEN_KEY = process.env.ZENCREATOR_API_KEY;
-const FAL_KEY = process.env.FAL_KEY;
+const WIRO_BASE = process.env.WIRO_API_BASE || "https://api.wiro.ai/v1";
+const API_KEY = process.env.WIRO_API_KEY;
+// Solo si tu proyecto de Wiro usa autenticación con firma (te dan clave y secreto):
+const API_SECRET = process.env.WIRO_API_SECRET || "";
 const PORT = process.env.PORT || 3000;
 
-// Proveedor de IA: si existe FAL_KEY se usa fal.ai; si no, ZenCreator.
-const PROVIDER = FAL_KEY ? "fal" : ZEN_KEY ? "zencreator" : null;
-if (!PROVIDER) {
-  console.error("Falta una clave de IA. Añade FAL_KEY (fal.ai) o ZENCREATOR_API_KEY en las variables de entorno.");
-  process.exit(1);
-}
-console.log(`Proveedor de IA: ${PROVIDER}`);
+// Los vídeos se generan con sonido. Este texto se añade al prompt para que el audio
+// suene real (ambiente, efectos y voces naturales), sin música de fondo.
+const AUDIO_HINT = "Include realistic, synchronized sound as if recorded live on location: natural ambient noise, sound effects that match every action and, if people speak or react, natural voices. No background music.";
+const withAudio = (prompt) => `${prompt ? prompt.replace(/[.\s]+$/, "") + ". " : ""}${AUDIO_HINT}`;
 
-// Herramientas. Para cada una:
-//  - files: imágenes que sube el usuario (campos del formulario)
-//  - fal:   modelo de fal.ai y cómo se arma su "input"
-//  - zen:   herramienta de ZenCreator y su "input" (nombres sin confirmar, ver su documentación)
-// Los modelos de fal.ai se pueden cambiar con las variables FAL_MODEL_VIDEO, FAL_MODEL_IMAGE y FAL_MODEL_FACESWAP.
+// Herramientas = modelos de Wiro. El "slug" (propietario/modelo) se puede cambiar con
+// variables de entorno sin tocar el código. cost = créditos de TU web.
+//  - video:    Seedance 2.5 (4–30 s, con audio sincronizado, parte de una imagen)
+//  - image:    Nano Banana (texto → imagen)
+//  - faceswap: desactivado hasta comprobar los campos del modelo (ver WIRO_FACESWAP_ENABLED)
 const TOOLS = {
   video: {
+    model: () => process.env.WIRO_VIDEO_MODEL || "bytedance/seedance-2-5",
     files: ["image"],
-    fal: {
-      // Seedance 2.5 permite vídeos de 4 a 30 segundos
-      model: process.env.FAL_MODEL_VIDEO || "bytedance/seedance-2.5/image-to-video",
-      build: ({ files, prompt, duration }) => ({
-        image_url: files.image,
-        prompt: prompt || "Animate this image with natural, subtle, realistic motion",
-        duration: String(duration),
-        resolution: "720p",
-      }),
+    discoverImageParam: true, // el nombre del campo de la imagen se lee del propio modelo
+    defaultOption: "5",
+    options: {
+      "5":  { seconds: 5,  resolution: "720p", cost: 10, freeOk: true },
+      "30": { seconds: 30, resolution: "480p", cost: 50, freeOk: false },
     },
-    zen: {
-      tool: process.env.ZENCREATOR_TOOL_VIDEO || "image_to_video",
-      build: ({ files, prompt }) => ({ image: files.image, prompt }),
-    },
+    build: ({ prompt, opt }) => ({
+      prompt: withAudio(prompt),
+      resolution: opt.resolution,
+      duration: String(opt.seconds),
+      generateAudio: "true",
+    }),
   },
   image: {
+    model: () => process.env.WIRO_IMAGE_MODEL || "google/nano-banana",
     files: [],
     needsPrompt: true,
-    fal: {
-      model: process.env.FAL_MODEL_IMAGE || "fal-ai/flux/schnell",
-      build: ({ prompt }) => ({ prompt, image_size: "landscape_16_9" }),
-    },
-    zen: {
-      tool: process.env.ZENCREATOR_TOOL_IMAGE || "by_prompt",
-      build: ({ prompt }) => ({ prompt }),
-    },
+    cost: 1,
+    freeOk: true,
+    build: ({ prompt }) => ({ prompt, aspectRatio: "1:1" }),
   },
   faceswap: {
+    model: () => process.env.WIRO_FACESWAP_MODEL || "wiro/face-swap",
+    disabled: process.env.WIRO_FACESWAP_ENABLED !== "true",
     files: ["target", "face"],
     needsConsent: true,
-    fal: {
-      model: process.env.FAL_MODEL_FACESWAP || "half-moon-ai/ai-face-swap/faceswapimage",
-      build: ({ files }) => ({ source_face_url: files.face, target_image_url: files.target }),
-    },
-    zen: {
-      tool: process.env.ZENCREATOR_TOOL_FACESWAP || "face_swap",
-      build: ({ files }) => ({ target_image: files.target, face_image: files.face }),
-    },
+    cost: 3,
+    freeOk: true,
+    build: () => ({}),
   },
 };
 
-// Palabras que usa ZenCreator para el estado de la generación.
-const DONE = ["completed", "succeeded", "success", "done", "ready", "finished"];
-const FAILED = ["failed", "error", "errored", "cancelled", "canceled"];
-
-/* ---------- Cuentas y sesiones ---------- */
-// Usuarios: se leen de la base de datos Neon (tabla USERS_TABLE, por defecto "users",
-// con columnas "email" y "password"). La contraseña puede estar en texto normal o con bcrypt ($2...).
-// Opcional: la variable WRAITHX_USERS (correo:clave,correo:clave) sigue funcionando como acceso de reserva.
-const USERS = new Map();
-for (const entry of (process.env.WRAITHX_USERS || "").split(",")) {
-  const i = entry.indexOf(":");
-  if (i < 1) continue;
-  USERS.set(entry.slice(0, i).trim().toLowerCase(), entry.slice(i + 1).trim());
-}
-
-const ADMINS = new Set((process.env.ADMIN_EMAILS || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean));
-if (ADMINS.size === 0) console.warn("Aviso: falta ADMIN_EMAILS. Solo los usuarios de WRAITHX_USERS serán admin.");
-
-const USERS_TABLE = process.env.USERS_TABLE || "users";
-if (!/^[a-z_][a-z0-9_]*$/i.test(USERS_TABLE)) {
-  console.error("USERS_TABLE no es un nombre de tabla válido.");
+if (!API_KEY) {
+  console.error("Falta WIRO_API_KEY. Añádela en las variables de entorno.");
   process.exit(1);
 }
-const pool = process.env.DATABASE_URL
-  ? new pg.Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false }, max: 5 })
-  : null;
-if (!pool && USERS.size === 0) console.warn("Aviso: no hay DATABASE_URL ni WRAITHX_USERS, nadie podrá entrar al panel.");
 
-// Busca solo las columnas de correo y contraseña de la tabla (se puede forzar con
-// USERS_EMAIL_COLUMN y USERS_PASSWORD_COLUMN si tienen un nombre raro).
-const EMAIL_COLS = ["email", "correo", "mail", "e_mail", "username", "user_email"];
-const PASS_COLS = ["password", "password_hash", "passwordhash", "pass_hash", "passwd", "pass", "hash", "contrasena", "contraseña", "clave"];
-let cols = null;
-async function findColumns() {
-  if (cols) return cols;
-  const r = await pool.query(
-    "SELECT column_name FROM information_schema.columns WHERE table_name = $1 AND table_schema = ANY (current_schemas(false))",
-    [USERS_TABLE]
+/* ---------- Base de datos y cuentas ---------- */
+// DATABASE_URL: cadena de conexión de Postgres (Neon, Supabase o Render Postgres)
+if (!process.env.DATABASE_URL) {
+  console.error("Falta DATABASE_URL. Crea una base de datos Postgres y añade su URL en Environment.");
+  process.exit(1);
+}
+const db = new pg.Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.DATABASE_SSL === "false" ? false : { rejectUnauthorized: false },
+  max: 5,
+});
+const REGISTRATION_OPEN = process.env.REGISTRATION_OPEN !== "false"; // pon "false" para cerrar el registro
+
+/* ---------- Créditos y pagos ---------- */
+// Primera generación gratis por persona (se desactiva con FREE_FIRST=false).
+const FREE_FIRST = process.env.FREE_FIRST !== "false";
+// Correos con uso ilimitado (tú), separados por comas: ADMIN_EMAILS=tu@correo.com
+const ADMINS = new Set((process.env.ADMIN_EMAILS || "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean));
+// Stripe (opcional). Sin estas claves, la web funciona pero no se pueden comprar créditos.
+const STRIPE_KEY = process.env.STRIPE_SECRET_KEY || "";
+const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET || "";
+const CURRENCY = (process.env.CURRENCY || "eur").toLowerCase();
+// Paquetes a la venta. cents = precio en céntimos. ⚠ Ajusta los precios para que te den margen:
+// mira cuánto te cuesta a ti cada crédito o dólar de Wiro y cuántos gasta cada herramienta.
+const PACKS = {
+  small:  { credits: 20,  cents: 500,  name: "20 créditos" },
+  medium: { credits: 60,  cents: 1200, name: "60 créditos" },
+  large:  { credits: 150, cents: 2500, name: "150 créditos" },
+};
+
+// ¿Le corresponde la primera generación gratis? (una por persona y una por red/IP)
+async function freeAvailable(email) {
+  if (!FREE_FIRST) return false;
+  const u = await db.query("SELECT free_used, ip_hash FROM users WHERE email = $1", [email]);
+  const row = u.rows[0];
+  if (!row || row.free_used) return false;
+  if (!row.ip_hash) return true;
+  const dup = await db.query(
+    "SELECT 1 FROM users WHERE ip_hash = $1 AND free_used = true AND email <> $2 LIMIT 1",
+    [row.ip_hash, email]
   );
-  const names = r.rows.map((x) => x.column_name);
-  const pick = (forced, list) => forced || list.find((c) => names.includes(c));
-  const email = pick(process.env.USERS_EMAIL_COLUMN, EMAIL_COLS);
-  const password = pick(process.env.USERS_PASSWORD_COLUMN, PASS_COLS);
-  const safe = (c) => typeof c === "string" && /^[\p{L}0-9_]+$/u.test(c);
-  if (!safe(email) || !safe(password)) {
-    console.error(`No encuentro las columnas de correo/contraseña en la tabla "${USERS_TABLE}". Columnas que tiene: ${names.join(", ") || "(la tabla no existe)"}`);
-    throw new Error("columnas no encontradas");
-  }
-  console.log(`Login con la tabla "${USERS_TABLE}": correo=${email}, contraseña=${password}`);
-  cols = { email, password };
-  return cols;
+  return dup.rowCount === 0;
 }
 
-// Devuelve true si el correo y la contraseña son correctos
-async function checkLogin(email, password) {
-  const reserve = USERS.get(email);
-  if (reserve !== undefined && safeEqual(password, reserve)) return true;
-  if (!pool) return false;
-  const c = await findColumns();
-  const r = await pool.query(`SELECT "${c.password}" AS pw FROM "${USERS_TABLE}" WHERE lower("${c.email}"::text) = $1 LIMIT 1`, [email]);
-  const stored = r.rows[0]?.pw;
-  if (!stored) return false;
-  if (/^\$2[aby]\$/.test(stored)) return bcrypt.compare(password, stored);
-  return safeEqual(password, stored);
+// Coste y opción elegida (duración) de una herramienta; null si la opción no es válida.
+function resolveOption(def, body) {
+  if (!def.options) return { cost: def.cost, freeOk: def.freeOk !== false, opt: null };
+  const opt = def.options[String(body.duration || def.defaultOption)];
+  return opt ? { cost: opt.cost, freeOk: opt.freeOk !== false, opt } : null;
 }
+
+// Cobra una generación. Devuelve { cost, free } o null si no tiene créditos.
+// Los administradores (ADMIN_EMAILS) no pagan nada.
+async function charge(email, cost, freeOk = true) {
+  if (ADMINS.has(email)) return { cost: 0, free: false };
+  if (freeOk && await freeAvailable(email)) {
+    const r = await db.query("UPDATE users SET free_used = true WHERE email = $1 AND free_used = false RETURNING email", [email]);
+    if (r.rowCount > 0) return { cost: 0, free: true };
+  }
+  const r = await db.query(
+    "UPDATE users SET credits = credits - $2 WHERE email = $1 AND credits >= $2 RETURNING credits",
+    [email, cost]
+  );
+  return r.rowCount > 0 ? { cost, free: false } : null;
+}
+
+async function refundCharge(email, { cost, free }) {
+  if (free) await db.query("UPDATE users SET free_used = false WHERE email = $1", [email]);
+  else if (cost > 0) await db.query("UPDATE users SET credits = credits + $2 WHERE email = $1", [email, cost]);
+}
+
+const scryptAsync = promisify(scrypt);
+async function hashPassword(password) {
+  const salt = randomBytes(16);
+  const key = await scryptAsync(password, salt, 64);
+  return `${salt.toString("hex")}:${key.toString("hex")}`;
+}
+async function checkPassword(password, stored) {
+  const [saltHex, keyHex] = String(stored || "").split(":");
+  if (!saltHex || !keyHex) return false;
+  const key = await scryptAsync(password, Buffer.from(saltHex, "hex"), 64);
+  const expected = Buffer.from(keyHex, "hex");
+  return key.length === expected.length && timingSafeEqual(key, expected);
+}
+const DUMMY_HASH = await hashPassword("dummy-password");
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 const SECRET = process.env.SESSION_SECRET || randomBytes(32).toString("hex");
 if (!process.env.SESSION_SECRET) {
@@ -162,20 +178,26 @@ function readUser(req) {
   if (sig.length !== expected.length || !timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
   try {
     const d = JSON.parse(Buffer.from(payload, "base64url").toString());
-    if (d.x < Date.now() || typeof d.e !== "string") return null;
+    if (d.x < Date.now()) return null;
     return d.e;
   } catch {
     return null;
   }
 }
 
-// Quién usa la web: una cuenta (sin límite diario) o un visitante (límite diario por IP)
-function identify(req, res, next) {
-  const email = readUser(req);
-  req.user = email;
-  req.admin = Boolean(email) && (ADMINS.has(email) || USERS.has(email));
-  req.who = email ? `u:${email}` : `ip:${req.ip}`;
-  next();
+async function requireAuth(req, res, next) {
+  try {
+    const user = readUser(req);
+    if (user) {
+      const r = await db.query("SELECT 1 FROM users WHERE email = $1", [user]);
+      if (r.rowCount > 0) { req.user = user; return next(); }
+    }
+    if (req.path.startsWith("/api/")) return res.status(401).json({ error: "Tu sesión terminó. Entra de nuevo." });
+    res.redirect("/login");
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Error interno." });
+  }
 }
 
 /* ---------- Límites ---------- */
@@ -191,52 +213,9 @@ function makeLimiter(max, windowMs) {
   };
 }
 const loginLimited = makeLimiter(10, 15 * 60 * 1000);  // 10 intentos cada 15 min por IP
-const genLimitedUser = makeLimiter(5, 10 * 60 * 1000);    // cuentas: 5 generaciones cada 10 min
-const genLimitedVisitor = makeLimiter(3, 10 * 60 * 1000); // visitantes: 3 cada 10 min
-
-/* ---------- Cupo gratuito diario ---------- */
-// Todo se puede cambiar con variables de entorno. Los contadores viven en memoria:
-// se reinician cada día (hora UTC) y también si Render reinicia el servidor.
-const num = (v, d) => (Number.isFinite(Number(v)) && v !== undefined && v !== "" ? Number(v) : d);
-const PER_VISITOR = {                       // por visitante y día
-  image: num(process.env.LIMIT_IMAGE_DAY, 5),
-  video: num(process.env.LIMIT_VIDEO_DAY, 1),
-  faceswap: process.env.PUBLIC_FACESWAP === "true" ? num(process.env.LIMIT_FACESWAP_DAY, 1) : 0,
-};
-const GLOBAL_CAP = {                        // entre todos los visitantes y por día (protege tu saldo)
-  image: num(process.env.GLOBAL_IMAGE_DAY, 200),
-  video: num(process.env.GLOBAL_VIDEO_DAY, 20),
-  faceswap: num(process.env.GLOBAL_FACESWAP_DAY, 10),
-};
-const NAMES = { image: "imágenes", video: "vídeos", faceswap: "cambios de cara" };
-const ONE = { image: "imagen", video: "vídeo", faceswap: "cambio de cara" };
-
-let usageDay = "";
-const usage = new Map();
-function today() {
-  const d = new Date().toISOString().slice(0, 10);
-  if (d !== usageDay) { usageDay = d; usage.clear(); }
-  return d;
-}
-const used = (who, kind) => (today(), usage.get(`${who}|${kind}`) || 0);
-const usedGlobal = (kind) => (today(), usage.get(`*|${kind}`) || 0);
-function consume(who, kind) {
-  today();
-  usage.set(`${who}|${kind}`, used(who, kind) + 1);
-  usage.set(`*|${kind}`, usedGlobal(kind) + 1);
-}
-function remaining(who, kind) {
-  return Math.max(0, Math.min(PER_VISITOR[kind] - used(who, kind), GLOBAL_CAP[kind] - usedGlobal(kind)));
-}
-function quotaError(who, kind) {
-  if (PER_VISITOR[kind] <= 0) return "Esta herramienta no está disponible en el acceso gratuito.";
-  if (usedGlobal(kind) >= GLOBAL_CAP[kind]) return "Hoy se agotó el cupo gratuito de esta herramienta. Vuelve mañana.";
-  if (used(who, kind) >= PER_VISITOR[kind]) {
-    const n = PER_VISITOR[kind];
-    return `Ya usaste ${n === 1 ? "tu" : "tus"} ${n} ${n === 1 ? ONE[kind] : NAMES[kind]} gratis de hoy. Vuelve mañana.`;
-  }
-  return null;
-}
+const registerLimited = makeLimiter(5, 60 * 60 * 1000); // 5 registros por hora por IP
+const genLimited = makeLimiter(5, 10 * 60 * 1000);     // 5 generaciones cada 10 min por usuario
+const dailyLimited = makeLimiter(Number(process.env.DAILY_LIMIT || 10), 24 * 60 * 60 * 1000); // generaciones por día y usuario
 
 /* ---------- App ---------- */
 const app = express();
@@ -253,35 +232,101 @@ const uploadFields = upload.fields([
   { name: "face", maxCount: 1 },
 ]);
 
-app.use("/api/public/v1", express.json({ limit: "12mb" }));
+// Webhook de Stripe: necesita el cuerpo sin procesar, por eso va antes de express.json()
+app.post("/api/stripe-webhook", express.raw({ type: "*/*", limit: "1mb" }), async (req, res) => {
+  try {
+    if (!STRIPE_WEBHOOK_SECRET) return res.status(503).end();
+    const sig = String(req.headers["stripe-signature"] || "");
+    const t = (sig.match(/t=(\d+)/) || [])[1];
+    const v1s = [...sig.matchAll(/v1=([0-9a-f]+)/g)].map((m) => m[1]);
+    const payload = Buffer.isBuffer(req.body) ? req.body.toString("utf8") : "";
+    if (!t || v1s.length === 0 || !payload) return res.status(400).end();
+    const expected = createHmac("sha256", STRIPE_WEBHOOK_SECRET).update(`${t}.${payload}`).digest("hex");
+    const fresh = Math.abs(Date.now() / 1000 - Number(t)) < 300;
+    const valid = fresh && v1s.some((v) => v.length === expected.length && timingSafeEqual(Buffer.from(v), Buffer.from(expected)));
+    if (!valid) return res.status(400).end();
+
+    const event = JSON.parse(payload);
+    if (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded") {
+      const sess = event.data.object;
+      const pack = PACKS[sess.metadata?.pack];
+      const email = String(sess.client_reference_id || "").toLowerCase();
+      if (sess.payment_status === "paid" && pack && email) {
+        // El id de la sesión es único: si Stripe reenvía el aviso, no se suman los créditos dos veces
+        const ins = await db.query(
+          "INSERT INTO payments (session_id, email, credits) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+          [sess.id, email, pack.credits]
+        );
+        if (ins.rowCount > 0) await db.query("UPDATE users SET credits = credits + $2 WHERE email = $1", [email, pack.credits]);
+      }
+    }
+    res.json({ received: true });
+  } catch (err) {
+    console.error("Webhook:", err);
+    res.status(500).end();
+  }
+});
+
 app.use(express.json({ limit: "10kb" }));
 app.use(express.static(path.join(__dirname, "public"), { extensions: ["html"] }));
 
 // Páginas privadas (no están en la carpeta pública)
-app.get("/panel", (req, res) => {
+app.get("/panel", requireAuth, (req, res) => {
   res.sendFile(path.join(__dirname, "private", "panel.html"));
 });
 
-app.post("/api/login", async (req, res) => {
-  if (loginLimited(req.ip)) {
-    return res.status(429).json({ error: "Demasiados intentos. Espera unos minutos." });
-  }
-  const email = String(req.body?.email || "").trim().toLowerCase();
-  const password = String(req.body?.password || "");
-  let ok = false;
-  try {
-    ok = email.length > 0 && (await checkLogin(email, password));
-  } catch (e) {
-    console.error("Error al comprobar el login:", e.message);
-    return res.status(500).json({ error: "No se pudo conectar con la base de datos." });
-  }
-  if (!ok) return res.status(401).json({ error: "Correo o contraseña incorrectos." });
-
+function setSession(req, res, email) {
   res.setHeader(
     "Set-Cookie",
     `${COOKIE}=${makeToken(email)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${MAX_AGE}${req.secure ? "; Secure" : ""}`
   );
-  res.json({ ok: true });
+}
+
+app.post("/api/register", async (req, res) => {
+  try {
+    if (!REGISTRATION_OPEN) return res.status(403).json({ error: "El registro está cerrado por ahora." });
+    if (registerLimited(req.ip)) return res.status(429).json({ error: "Demasiados registros desde aquí. Inténtalo más tarde." });
+
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const password = String(req.body?.password || "");
+    if (email.length > 254 || !EMAIL_RE.test(email)) return res.status(400).json({ error: "Escribe un correo válido." });
+    if (password.length < 8) return res.status(400).json({ error: "La contraseña debe tener al menos 8 caracteres." });
+    if (password.length > 200) return res.status(400).json({ error: "La contraseña es demasiado larga." });
+
+    const hash = await hashPassword(password);
+    const r = await db.query(
+      "INSERT INTO users (email, pass_hash, ip_hash) VALUES ($1, $2, $3) ON CONFLICT (email) DO NOTHING",
+      [email, hash, createHash("sha256").update(`${SECRET}|${req.ip}`).digest("hex")]
+    );
+    if (r.rowCount === 0) return res.status(409).json({ error: "Ese correo ya está registrado. Prueba a entrar." });
+
+    setSession(req, res, email);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Error interno." });
+  }
+});
+
+app.post("/api/login", async (req, res) => {
+  try {
+    if (loginLimited(req.ip)) {
+      return res.status(429).json({ error: "Demasiados intentos. Espera unos minutos." });
+    }
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const password = String(req.body?.password || "");
+    const r = await db.query("SELECT pass_hash FROM users WHERE email = $1", [email]);
+    const row = r.rows[0];
+    // Se calcula siempre el hash, exista o no el correo, para no dar pistas
+    const ok = await checkPassword(password, row ? row.pass_hash : DUMMY_HASH);
+    if (!row || !ok) return res.status(401).json({ error: "Correo o contraseña incorrectos." });
+
+    setSession(req, res, email);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Error interno." });
+  }
 });
 
 app.post("/api/logout", (req, res) => {
@@ -289,330 +334,288 @@ app.post("/api/logout", (req, res) => {
   res.json({ ok: true });
 });
 
-app.get("/api/quota", identify, (req, res) => {
-  const next = new Date(); next.setUTCHours(24, 0, 0, 0);
-  const enabled = {}, left = {};
-  for (const kind of Object.keys(TOOLS)) {
-    enabled[kind] = req.admin || PER_VISITOR[kind] > 0;
-    left[kind] = req.admin ? null : remaining(req.who, kind);
-  }
-  res.json({ admin: req.admin, email: req.user, enabled, remaining: left, maxDuration: req.admin ? 30 : 5, resetsAt: next.toISOString() });
-});
-
-/* ---------- Proveedores de IA ---------- */
-async function callJson(url, headers, options = {}) {
-  const res = await fetch(url, { ...options, headers: { "Content-Type": "application/json", ...headers, ...(options.headers || {}) } });
-  const text = await res.text();
-  let data;
-  try { data = JSON.parse(text); } catch { data = { raw: text }; }
-  return { ok: res.ok, status: res.status, data };
-}
-
-const zen = (pathname, options) =>
-  callJson(`${API_BASE}${pathname}`, { Authorization: `Bearer ${ZEN_KEY}` }, options);
-
-const FAL_HOSTS = ["https://queue.fal.run/", "https://queue.falrun.com/"];
-const fal = (url, options) => callJson(url, { Authorization: `Key ${FAL_KEY}` }, options);
-
-// Trabajos de fal.ai en curso: id interno -> direcciones de estado y resultado
-const jobs = new Map();
-setInterval(() => {
-  const old = Date.now() - 60 * 60 * 1000;
-  for (const [id, j] of jobs) if (j.created < old) jobs.delete(id);
-}, 10 * 60 * 1000).unref();
-
-// Busca la primera URL de imagen o vídeo dentro de cualquier respuesta.
-const MEDIA_RE = /^https?:\/\/\S+\.(mp4|webm|mov|png|jpe?g|webp)(\?\S*)?$/i;
-function findMediaUrl(value) {
-  if (typeof value === "string") return MEDIA_RE.test(value) ? value : null;
-  if (Array.isArray(value)) {
-    for (const v of value) { const f = findMediaUrl(v); if (f) return f; }
-  } else if (value && typeof value === "object") {
-    for (const v of Object.values(value)) { const f = findMediaUrl(v); if (f) return f; }
-  }
-  return null;
-}
-const kindOf = (url) => (/\.(mp4|webm|mov)(\?|$)/i.test(url) ? "video" : "image");
-
-// Resultado de fal.ai: primero los campos habituales, luego una búsqueda general
-function pickFalMedia(data) {
-  const direct = data?.video?.url || data?.images?.[0]?.url || data?.image?.url;
-  const url = direct || findMediaUrl(data);
-  if (!url) return null;
-  const type = data?.video?.url ? "video" : direct ? "image" : kindOf(url);
-  return { url, type };
-}
-
-const toDataUrl = (file) => `data:${file.mimetype};base64,${file.buffer.toString("base64")}`;
-
-app.post("/api/generate/:kind", identify, uploadFields, async (req, res) => {
+app.get("/api/me", requireAuth, async (req, res) => {
   try {
-    const def = TOOLS[req.params.kind];
-    if (!def) return res.status(404).json({ error: "Herramienta no disponible." });
-
-    const kind = req.params.kind;
-    if ((req.admin ? genLimitedUser : genLimitedVisitor)(req.who)) {
-      return res.status(429).json({ error: "Vas muy rápido. Inténtalo de nuevo en unos minutos." });
-    }
-    if (!req.admin) {
-      const blocked = quotaError(req.who, kind);
-      if (blocked) return res.status(429).json({ error: blocked });
-    }
-
-    const prompt = String(req.body.prompt || "").trim().slice(0, 500);
-    const wanted = ["5", "10", "15", "30"].includes(String(req.body.duration)) ? String(req.body.duration) : "5";
-    const duration = req.admin ? wanted : "5"; // el acceso gratuito solo permite clips de 5 segundos
-    if (def.needsPrompt && !prompt) return res.status(400).json({ error: "Escribe una descripción." });
-    if (def.needsConsent && req.body.consent !== "true") {
-      return res.status(400).json({ error: "Confirma que tienes permiso para usar esas caras." });
-    }
-
-    const files = {};
-    for (const name of def.files) {
-      const f = req.files?.[name]?.[0];
-      if (!f) return res.status(400).json({ error: "Faltan imágenes por subir." });
-      if (!/^image\/(png|jpe?g|webp)$/.test(f.mimetype)) {
-        return res.status(400).json({ error: "Usa imágenes PNG, JPG o WebP." });
-      }
-      files[name] = toDataUrl(f);
-    }
-
-    const failMsg = "No se pudo iniciar la generación. Revisa los logs del servidor.";
-
-    if (PROVIDER === "fal") {
-      const { ok, status, data } = await fal(`https://queue.fal.run/${def.fal.model}`, {
-        method: "POST",
-        body: JSON.stringify(def.fal.build({ files, prompt, duration })),
-      });
-      const valid = (u) => typeof u === "string" && FAL_HOSTS.some((h) => u.startsWith(h));
-      if (!ok || !valid(data.status_url) || !valid(data.response_url)) {
-        console.error(`Error al crear la generación en fal (${req.params.kind}):`, status, JSON.stringify(data).slice(0, 800));
-        return res.status(502).json({ error: failMsg });
-      }
-      const id = randomUUID();
-      if (!req.admin) consume(req.who, kind);
-      jobs.set(id, { who: req.who, statusUrl: data.status_url, responseUrl: data.response_url, created: Date.now() });
-      return res.json({ id });
-    }
-
-    const { ok, status, data } = await zen("/generations", {
-      method: "POST",
-      headers: { "Idempotency-Key": randomUUID() },
-      body: JSON.stringify({ tool: def.zen.tool, input: def.zen.build({ files, prompt, duration }) }),
+    const r = await db.query("SELECT credits FROM users WHERE email = $1", [req.user]);
+    res.json({
+      email: req.user,
+      admin: ADMINS.has(req.user),
+      credits: r.rows[0]?.credits ?? 0,
+      free: await freeAvailable(req.user),
+      costs: Object.fromEntries(Object.entries(TOOLS).filter(([, v]) => !v.options).map(([k, v]) => [k, v.cost])),
+      videoOptions: Object.entries(TOOLS.video.options).map(([key, o]) => ({ key, seconds: o.seconds, cost: o.cost, freeOk: o.freeOk !== false })),
+      canBuy: Boolean(STRIPE_KEY && STRIPE_WEBHOOK_SECRET),
+      currency: CURRENCY,
+      packs: Object.fromEntries(Object.entries(PACKS).map(([k, v]) => [k, { credits: v.credits, cents: v.cents }])),
     });
-    if (!ok) {
-      console.error(`Error al crear la generación (${req.params.kind}):`, status, JSON.stringify(data).slice(0, 800));
-      return res.status(502).json({ error: failMsg });
-    }
-    if (!req.admin) consume(req.who, kind);
-    res.json({ id: data.id });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Error interno." });
   }
 });
 
-app.get("/api/status/:id", identify, async (req, res) => {
+app.post("/api/checkout", requireAuth, async (req, res) => {
   try {
-    if (PROVIDER === "fal") {
-      const job = jobs.get(req.params.id);
-      if (!job || job.who !== req.who) {
-        return res.status(404).json({ state: "failed", error: "No se encontró la generación. Inténtalo de nuevo." });
-      }
-      const st = await fal(job.statusUrl);
-      if (!st.ok) {
-        console.error("Error al consultar el estado en fal:", st.status, JSON.stringify(st.data).slice(0, 800));
-        return res.status(502).json({ state: "failed", error: "No se pudo consultar el estado." });
-      }
-      const label = String(st.data.status || "").toUpperCase();
-      if (label !== "COMPLETED") return res.json({ state: "working", status: label.toLowerCase() });
+    if (!STRIPE_KEY || !STRIPE_WEBHOOK_SECRET) return res.status(503).json({ error: "Los pagos aún no están activados." });
+    const packId = String(req.body?.pack || "");
+    const pack = PACKS[packId];
+    if (!pack) return res.status(400).json({ error: "Paquete no válido." });
 
-      // Un trabajo fallido también llega como COMPLETED: el error aparece al pedir el resultado
-      const r = await fal(job.responseUrl);
-      jobs.delete(req.params.id);
-      if (!r.ok) {
-        console.error("La generación falló en fal:", r.status, JSON.stringify(r.data).slice(0, 800));
-        return res.json({ state: "failed", error: "La generación falló." });
+    const base = process.env.PUBLIC_URL || `${req.protocol}://${req.get("host")}`;
+    const form = new URLSearchParams({
+      mode: "payment",
+      success_url: `${base}/panel?paid=1`,
+      cancel_url: `${base}/panel`,
+      client_reference_id: req.user,
+      customer_email: req.user,
+      "metadata[pack]": packId,
+      "line_items[0][quantity]": "1",
+      "line_items[0][price_data][currency]": CURRENCY,
+      "line_items[0][price_data][unit_amount]": String(pack.cents),
+      "line_items[0][price_data][product_data][name]": `wraithx.ai · ${pack.name}`,
+    });
+    const r = await fetch("https://api.stripe.com/v1/checkout/sessions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${STRIPE_KEY}`, "Content-Type": "application/x-www-form-urlencoded" },
+      body: form,
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.url) {
+      console.error("Stripe checkout:", r.status, JSON.stringify(d));
+      return res.status(502).json({ error: "No se pudo abrir el pago. Inténtalo de nuevo." });
+    }
+    res.json({ url: d.url });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Error interno." });
+  }
+});
+
+/* ---------- Wiro ---------- */
+// Llamada a la API de Wiro. Con "form" envía multipart (archivos); con "json", JSON.
+async function wiro(pathname, { json, form } = {}) {
+  const headers = { "x-api-key": API_KEY };
+  if (API_SECRET) {
+    const nonce = String(Math.floor(Date.now() / 1000));
+    headers["x-nonce"] = nonce;
+    headers["x-signature"] = createHmac("sha256", API_KEY).update(API_SECRET + nonce).digest("hex");
+  }
+  let body;
+  if (form) body = form;
+  else { headers["Content-Type"] = "application/json"; body = JSON.stringify(json || {}); }
+
+  const res = await fetch(`${WIRO_BASE}${pathname}`, { method: "POST", headers, body });
+  const text = await res.text();
+  let data;
+  try { data = JSON.parse(text); } catch { data = { raw: text }; }
+  return { ok: res.ok && data.result !== false, status: res.status, data };
+}
+
+class UserError extends Error {}
+
+// Mensaje seguro para el usuario según el error de Wiro (el detalle completo va a los logs).
+function apiMessage(status, data) {
+  const errs = Array.isArray(data?.errors)
+    ? data.errors.map((e) => (typeof e === "string" ? e : JSON.stringify(e))).join(" ")
+    : "";
+  if (status === 402 || /balance|credit|insufficient|fund|payment/i.test(errs)) {
+    return "El servicio se ha quedado sin saldo. Avisa al administrador.";
+  }
+  if (status === 401 || status === 403) return "El servicio no está disponible en este momento.";
+  if (status === 429) return "Hay demasiadas peticiones. Inténtalo en un minuto.";
+  if (status === 400 && errs) return `No se pudo iniciar: ${errs.slice(0, 200)}`;
+  return "No se pudo iniciar la generación. Inténtalo de nuevo.";
+}
+
+// Lee de /Tool/Detail cómo se llama el campo de imagen del modelo (y lo guarda en memoria).
+const paramCache = new Map();
+async function imageParamId(slug, fallback = "inputImage") {
+  if (paramCache.has(slug)) return paramCache.get(slug);
+  let id = fallback;
+  try {
+    const [owner, project] = slug.split("/");
+    const r = await wiro("/Tool/Detail", { json: { slugowner: owner, slugproject: project } });
+    const items = (r.data?.tool?.[0]?.parameters || []).flatMap((g) => g.items || []);
+    const files = items.filter((i) => /file|image/i.test(i.type || ""));
+    const prefer = ["inputImage", "firstFrameImage", "first_frame_image", "startImage", "image"];
+    const pick = prefer.map((n) => files.find((i) => i.id === n)).find(Boolean) || files[0];
+    if (pick) id = pick.id;
+    else console.error(`No encontré un campo de imagen en ${slug}. Uso "${fallback}".`);
+  } catch (err) {
+    console.error("No se pudo leer el modelo:", err);
+  }
+  paramCache.set(slug, id);
+  return id;
+}
+
+// Elige la URL del resultado entre los archivos de salida de la tarea.
+function pickOutput(outputs, kind) {
+  const list = (Array.isArray(outputs) ? outputs : []).filter((o) => typeof o?.url === "string");
+  const want = kind === "video" ? "video/" : "image/";
+  return list.find((o) => String(o.contenttype || "").startsWith(want)) || list[0] || null;
+}
+
+app.post("/api/generate/:kind", requireAuth, uploadFields, async (req, res) => {
+  try {
+    const kind = req.params.kind;
+    const def = TOOLS[kind];
+    if (!def) return res.status(404).json({ error: "Herramienta no disponible." });
+    if (def.disabled) return res.status(503).json({ error: "Esta herramienta aún no está disponible." });
+
+    const prompt = String(req.body.prompt || "").trim().slice(0, 500);
+    if (def.needsPrompt && !prompt) return res.status(400).json({ error: "Escribe una descripción." });
+    if (def.needsConsent && req.body.consent !== "true") {
+      return res.status(400).json({ error: "Confirma que tienes permiso para usar esas caras." });
+    }
+    const choice = resolveOption(def, req.body);
+    if (!choice) return res.status(400).json({ error: "Duración no válida." });
+
+    const uploads = {};
+    for (const name of def.files) {
+      const f = req.files?.[name]?.[0];
+      if (!f) return res.status(400).json({ error: "Faltan imágenes por subir." });
+      if (!/^image\/(png|jpe?g|webp)$/.test(f.mimetype)) {
+        return res.status(400).json({ error: "Usa imágenes PNG, JPG o WebP." });
       }
-      const media = pickFalMedia(r.data);
-      if (!media) {
-        console.error("Terminó pero no encontré el resultado. Respuesta:", JSON.stringify(r.data).slice(0, 800));
-        return res.status(502).json({ state: "failed", error: "Terminó, pero no se encontró el resultado." });
-      }
-      return res.json({ state: "done", url: media.url, type: media.type });
+      uploads[name] = f;
     }
 
-    const id = encodeURIComponent(req.params.id);
-    const { ok, status, data } = await zen(`/generations/${id}`);
-    if (!ok) {
-      console.error("Error al consultar el estado:", status, JSON.stringify(data).slice(0, 800));
+    if (!ADMINS.has(req.user) && dailyLimited(req.user)) {
+      return res.status(429).json({ error: "Has alcanzado tu límite diario. Vuelve mañana." });
+    }
+    if (!ADMINS.has(req.user) && genLimited(req.user)) {
+      return res.status(429).json({ error: "Has llegado al límite. Inténtalo de nuevo en unos minutos." });
+    }
+
+    // Se cobra antes de generar; si algo falla, se devuelve.
+    const charged = await charge(req.user, choice.cost, choice.freeOk);
+    if (!charged) {
+      return res.status(402).json({ error: `Necesitas ${choice.cost} créditos para esto. Compra más para seguir.`, needCredits: true });
+    }
+
+    try {
+      const slug = def.model();
+      const [owner, project] = slug.split("/");
+      const params = def.build({ prompt, opt: choice.opt });
+
+      let r;
+      if (def.files.length > 0) {
+        // Con imágenes: multipart. El archivo va en el campo que el modelo espera.
+        const form = new FormData();
+        for (const [k, v] of Object.entries(params)) form.append(k, String(v));
+        for (const name of def.files) {
+          const f = uploads[name];
+          const field = def.discoverImageParam ? await imageParamId(slug) : name;
+          const ext = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp" }[f.mimetype] || "png";
+          form.append(field, new Blob([f.buffer], { type: f.mimetype }), `${name}.${ext}`);
+        }
+        r = await wiro(`/Run/${owner}/${project}`, { form });
+      } else {
+        r = await wiro(`/Run/${owner}/${project}`, { json: params });
+      }
+
+      const taskId = r.data?.taskid;
+      if (!r.ok || !taskId) {
+        console.error(`Error al iniciar la tarea (${kind}, ${slug}):`, r.status, JSON.stringify(r.data));
+        throw new UserError(apiMessage(r.status, r.data));
+      }
+
+      await db.query(
+        "INSERT INTO generations (gen_id, email, kind, cost, was_free) VALUES ($1, $2, $3, $4, $5)",
+        [String(taskId), req.user, kind, charged.cost, charged.free]
+      );
+      // El tipo (video/imagen) viaja en el id para saber cómo mostrar el resultado.
+      res.json({ id: `${kind}:${taskId}` });
+    } catch (err) {
+      await refundCharge(req.user, charged).catch((e) => console.error("Error al devolver créditos:", e));
+      throw err;
+    }
+  } catch (err) {
+    if (err instanceof UserError) return res.status(502).json({ error: err.message });
+    console.error(err);
+    res.status(500).json({ error: "Error interno." });
+  }
+});
+
+// Devuelve el crédito una sola vez, aunque el navegador consulte varias veces.
+async function refundOnce(genId, email) {
+  const rf = await db.query(
+    "UPDATE generations SET refunded = true WHERE gen_id = $1 AND email = $2 AND refunded = false RETURNING cost, was_free",
+    [genId, email]
+  );
+  if (rf.rowCount > 0) await refundCharge(email, { cost: rf.rows[0].cost, free: rf.rows[0].was_free });
+}
+
+app.get("/api/status/:id", requireAuth, async (req, res) => {
+  try {
+    const [kind, genId] = String(req.params.id).split(":");
+    if (!TOOLS[kind] || !genId || !/^[\w-]+$/.test(genId)) {
+      return res.status(400).json({ state: "failed", error: "Identificador no válido." });
+    }
+    // Solo quien la creó puede consultarla
+    const own = await db.query("SELECT 1 FROM generations WHERE gen_id = $1 AND email = $2", [genId, req.user]);
+    if (own.rowCount === 0) return res.status(404).json({ state: "failed", error: "Generación no encontrada." });
+
+    const r = await wiro("/Task/Detail", { json: { taskid: genId } });
+    const task = r.data?.tasklist?.[0];
+    if (!r.ok || !task) {
+      console.error("Error al consultar la tarea:", r.status, JSON.stringify(r.data));
       return res.status(502).json({ state: "failed", error: "No se pudo consultar el estado." });
     }
 
-    const raw = String(data.status || "").toLowerCase();
-    const url = findMediaUrl(data);
+    const st = String(task.status || "");
 
-    if (FAILED.includes(raw)) return res.json({ state: "failed", error: "La generación falló." });
-    if (DONE.includes(raw) || url) {
-      if (!url) {
-        console.error("Terminó pero no encontré la URL. Respuesta:", JSON.stringify(data).slice(0, 800));
-        return res.status(502).json({ state: "failed", error: "Terminó, pero no se encontró el resultado." });
-      }
-      return res.json({ state: "done", url, type: kindOf(url) });
+    if (st === "task_cancel") {
+      await refundOnce(genId, req.user);
+      return res.json({ state: "failed", error: "La generación se canceló. Te hemos devuelto el crédito." });
     }
-    res.json({ state: "working", status: raw });
+
+    if (st === "task_postprocess_end") {
+      // pexit "0" = éxito. Si falla, Wiro no cobra y nosotros devolvemos el crédito.
+      const out = String(task.pexit) === "0" ? pickOutput(task.outputs, kind) : null;
+      if (!out) {
+        console.error("Tarea terminada sin resultado:", JSON.stringify({ pexit: task.pexit, outputs: task.outputs, debugerror: task.debugerror }));
+        await refundOnce(genId, req.user);
+        return res.json({ state: "failed", error: "La generación falló. Te hemos devuelto el crédito." });
+      }
+      const type = String(out.contenttype || "").startsWith("video/") || kind === "video" ? "video" : "image";
+      return res.json({ state: "done", url: out.url, type });
+    }
+
+    res.json({ state: "working", status: st });
   } catch (err) {
     console.error(err);
     res.status(500).json({ state: "failed", error: "Error interno." });
   }
 });
 
-/* ---------- API pública (para clientes con clave) ---------- */
-// Claves en la variable WRAITHX_API_KEYS, separadas por comas, con este formato:
-//   nombre:clave:imagenesPorDia:videosPorDia:segundosMaximos
-// Ejemplo: cliente1:wx_live_abc123def456ghi789:50:5:10
-// (la clave: solo letras, números y guion bajo; al menos 16 caracteres)
-const API_KEYS = new Map();
-for (const entry of (process.env.WRAITHX_API_KEYS || "").split(",")) {
-  const [name, key, img, vid, sec] = entry.trim().split(":");
-  if (!name || !key || key.length < 16) continue;
-  API_KEYS.set(createHash("sha256").update(key).digest("hex"), {
-    name,
-    maxSeconds: num(sec, 10),
-    limits: {
-      image: num(img, 50),
-      video: num(vid, 5),
-      faceswap: process.env.API_FACESWAP === "true" ? num(process.env.LIMIT_API_FACESWAP_DAY, 5) : 0,
-    },
+// Solo administradores: busca modelos de Wiro y consulta sus campos (para ajustar la configuración).
+app.get("/api/admin/models", requireAuth, async (req, res) => {
+  if (!ADMINS.has(req.user)) return res.status(403).json({ error: "Solo administradores." });
+  const r = await wiro("/Tool/List", {
+    json: { search: String(req.query.search || ""), limit: "20", summary: true, hideworkflows: true },
   });
-}
-const API_GLOBAL = {                         // tope diario entre todos los clientes de la API
-  image: num(process.env.GLOBAL_API_IMAGE_DAY, 500),
-  video: num(process.env.GLOBAL_API_VIDEO_DAY, 50),
-  faceswap: num(process.env.GLOBAL_API_FACESWAP_DAY, 20),
-};
-const apiLimited = makeLimiter(60, 60 * 1000); // 60 peticiones por minuto y clave
-const usedApiGlobal = (kind) => (today(), usage.get(`api|${kind}`) || 0);
-const apiError = (res, status, code, message) => res.status(status).json({ error: { code, message } });
-
-function apiAuth(req, res, next) {
-  if (PROVIDER !== "fal") return apiError(res, 501, "not_available", "La API no está disponible en este momento.");
-  const m = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization || "");
-  const entry = m && API_KEYS.get(createHash("sha256").update(m[1]).digest("hex"));
-  if (!entry) return apiError(res, 401, "invalid_api_key", "API key inválida o ausente.");
-  if (apiLimited(entry.name)) return apiError(res, 429, "rate_limited", "Demasiadas peticiones. Espera un momento.");
-  req.api = entry;
-  req.apiWho = `key:${entry.name}`;
-  next();
-}
-
-const API_TOOLS = { text_to_image: "image", image_to_video: "video", face_swap: "faceswap" };
-const validImage = (u) =>
-  typeof u === "string" && u.length <= 20_000_000 &&
-  ((u.length <= 2000 && /^https:\/\/\S+$/.test(u)) || /^data:image\/(png|jpe?g|webp);base64,/.test(u.slice(0, 40)));
-
-app.post("/api/public/v1/generations", apiAuth, async (req, res) => {
-  try {
-    const { tool, input } = req.body || {};
-    const key = API_TOOLS[tool];
-    if (!key) return apiError(res, 400, "unknown_tool", `Herramienta no válida. Usa: ${Object.keys(API_TOOLS).join(", ")}.`);
-    if (!input || typeof input !== "object") return apiError(res, 400, "invalid_input", "Falta el objeto input.");
-
-    const limit = req.api.limits[key];
-    if (limit <= 0) return apiError(res, 403, "tool_disabled", "Esta herramienta no está habilitada para tu clave.");
-
-    const prompt = String(input.prompt || "").trim().slice(0, 500);
-    let falInput;
-    if (tool === "text_to_image") {
-      if (!prompt) return apiError(res, 400, "invalid_input", "input.prompt es obligatorio.");
-      falInput = TOOLS.image.fal.build({ prompt });
-    } else if (tool === "image_to_video") {
-      if (!validImage(input.image_url)) {
-        return apiError(res, 400, "invalid_input", "input.image_url debe ser una URL https o una imagen PNG/JPG/WebP en data URL.");
-      }
-      const duration = String(input.duration ?? "5");
-      if (!["5", "10", "15", "30"].includes(duration)) {
-        return apiError(res, 400, "invalid_input", "input.duration debe ser 5, 10, 15 o 30.");
-      }
-      if (Number(duration) > req.api.maxSeconds) {
-        return apiError(res, 403, "duration_not_allowed", `Tu clave permite vídeos de hasta ${req.api.maxSeconds} segundos.`);
-      }
-      falInput = TOOLS.video.fal.build({ files: { image: input.image_url }, prompt, duration });
-    } else {
-      if (!validImage(input.source_face_url) || !validImage(input.target_image_url)) {
-        return apiError(res, 400, "invalid_input", "input.source_face_url e input.target_image_url deben ser imágenes válidas.");
-      }
-      falInput = TOOLS.faceswap.fal.build({ files: { face: input.source_face_url, target: input.target_image_url } });
-    }
-
-    if (used(req.apiWho, key) >= limit) {
-      return apiError(res, 429, "quota_exceeded", `Has usado el cupo diario de tu clave para ${tool} (${limit}).`);
-    }
-    if (usedApiGlobal(key) >= API_GLOBAL[key]) {
-      return apiError(res, 503, "capacity_reached", "La API alcanzó su capacidad de hoy. Inténtalo mañana.");
-    }
-
-    const { ok, status, data } = await fal(`https://queue.fal.run/${TOOLS[key].fal.model}`, {
-      method: "POST",
-      body: JSON.stringify(falInput),
-    });
-    const valid = (u) => typeof u === "string" && FAL_HOSTS.some((h) => u.startsWith(h));
-    if (!ok || !valid(data.status_url) || !valid(data.response_url)) {
-      console.error(`API: error al crear la generación (${tool}):`, status, JSON.stringify(data).slice(0, 800));
-      return apiError(res, 502, "provider_error", "No se pudo iniciar la generación.");
-    }
-
-    const id = `gen_${randomUUID().replace(/-/g, "")}`;
-    jobs.set(id, { who: req.apiWho, statusUrl: data.status_url, responseUrl: data.response_url, created: Date.now() });
-    usage.set(`${req.apiWho}|${key}`, used(req.apiWho, key) + 1);
-    usage.set(`api|${key}`, usedApiGlobal(key) + 1);
-    res.status(202).json({ id, tool, status: "queued" });
-  } catch (err) {
-    console.error(err);
-    apiError(res, 500, "internal_error", "Error interno.");
-  }
+  const list = (r.data?.tool || []).map((t) => ({
+    slug: `${t.cleanslugowner || t.slugowner}/${t.cleanslugproject || t.slugproject}`,
+    title: t.title,
+    categories: t.categories,
+  }));
+  res.json(list);
 });
 
-app.get("/api/public/v1/generations/:id", apiAuth, async (req, res) => {
-  try {
-    const job = jobs.get(req.params.id);
-    if (!job || job.who !== req.apiWho) return apiError(res, 404, "not_found", "No existe esa generación.");
-    if (job.result) return res.json(job.result);
-
-    const id = req.params.id;
-    const st = await fal(job.statusUrl);
-    if (!st.ok) {
-      console.error("API: error al consultar el estado:", st.status, JSON.stringify(st.data).slice(0, 800));
-      return apiError(res, 502, "provider_error", "No se pudo consultar el estado.");
-    }
-    const label = String(st.data.status || "").toUpperCase();
-    if (label === "IN_QUEUE") return res.json({ id, status: "queued" });
-    if (label !== "COMPLETED") return res.json({ id, status: "processing" });
-
-    const r = await fal(job.responseUrl);
-    if (!r.ok) {
-      console.error("API: la generación falló:", r.status, JSON.stringify(r.data).slice(0, 800));
-      job.result = { id, status: "failed", error: { code: "generation_failed", message: "La generación falló." } };
-      return res.json(job.result);
-    }
-    const media = pickFalMedia(r.data);
-    job.result = media
-      ? { id, status: "completed", output: { type: media.type, url: media.url } }
-      : { id, status: "failed", error: { code: "no_output", message: "Terminó, pero no se encontró el resultado." } };
-    res.json(job.result);
-  } catch (err) {
-    console.error(err);
-    apiError(res, 500, "internal_error", "Error interno.");
-  }
-});
-
-app.get("/api/public/v1/me", apiAuth, (req, res) => {
-  const out = {};
-  for (const kind of Object.keys(req.api.limits)) {
-    const limit = req.api.limits[kind];
-    out[kind] = { limit, used: used(req.apiWho, kind), remaining: Math.max(0, limit - used(req.apiWho, kind)) };
-  }
-  res.json({ name: req.api.name, max_video_seconds: req.api.maxSeconds, daily: out });
+app.get("/api/admin/model", requireAuth, async (req, res) => {
+  if (!ADMINS.has(req.user)) return res.status(403).json({ error: "Solo administradores." });
+  const [owner, project] = String(req.query.slug || "").split("/");
+  if (!owner || !project) return res.status(400).json({ error: "Usa ?slug=propietario/modelo" });
+  const r = await wiro("/Tool/Detail", { json: { slugowner: owner, slugproject: project } });
+  const t = r.data?.tool?.[0];
+  if (!t) return res.status(404).json({ error: "Modelo no encontrado.", detail: r.data });
+  res.json({
+    slug: `${owner}/${project}`,
+    title: t.title,
+    parameters: (t.parameters || []).flatMap((g) => g.items || []).map((i) => ({ id: i.id, type: i.type, required: i.required })),
+    price: t.dynamicprice,
+  });
 });
 
 // Errores de subida (por ejemplo, imagen demasiado grande)
@@ -623,5 +626,40 @@ app.use((err, req, res, next) => {
   console.error(err);
   res.status(500).json({ error: "Error interno." });
 });
+
+app.get("/", (req, res, next) => {
+  if (readUser(req)) return res.redirect("/panel");
+  next();
+});
+
+await db.query(`
+  CREATE TABLE IF NOT EXISTS users (
+    email TEXT PRIMARY KEY,
+    pass_hash TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )
+`);
+await db.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS credits INTEGER NOT NULL DEFAULT 0");
+await db.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS free_used BOOLEAN NOT NULL DEFAULT false");
+await db.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS ip_hash TEXT");
+await db.query(`
+  CREATE TABLE IF NOT EXISTS generations (
+    gen_id TEXT PRIMARY KEY,
+    email TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    cost INTEGER NOT NULL,
+    was_free BOOLEAN NOT NULL DEFAULT false,
+    refunded BOOLEAN NOT NULL DEFAULT false,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )
+`);
+await db.query(`
+  CREATE TABLE IF NOT EXISTS payments (
+    session_id TEXT PRIMARY KEY,
+    email TEXT NOT NULL,
+    credits INTEGER NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )
+`);
 
 app.listen(PORT, () => console.log(`Listo en http://localhost:${PORT}`));
