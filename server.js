@@ -268,12 +268,18 @@ app.post("/api/stripe-webhook", express.raw({ type: "*/*", limit: "1mb" }), asyn
 });
 
 app.use(express.json({ limit: "10kb" }));
-app.use(express.static(path.join(__dirname, "public"), { extensions: ["html"] }));
-
-// Páginas privadas (no están en la carpeta pública)
-app.get("/panel", requireAuth, (req, res) => {
+// IMPORTANTE: estas rutas van ANTES de la carpeta pública. Así, aunque exista un panel.html
+// o un index.html antiguo en "public", el panel de pago es siempre el de "private".
+app.get(["/panel", "/panel.html"], requireAuth, (req, res) => {
   res.sendFile(path.join(__dirname, "private", "panel.html"));
 });
+// Quien ya inició sesión entra directo al panel en vez de ver la página pública
+app.get(["/", "/index.html"], (req, res, next) => {
+  if (readUser(req)) return res.redirect("/panel");
+  next();
+});
+
+app.use(express.static(path.join(__dirname, "public"), { extensions: ["html"] }));
 
 function setSession(req, res, email) {
   res.setHeader(
@@ -643,11 +649,6 @@ app.use((err, req, res, next) => {
   }
   console.error(err);
   res.status(500).json({ error: "Error interno." });
-});
-
-app.get("/", (req, res, next) => {
-  if (readUser(req)) return res.redirect("/panel");
-  next();
 });
 
 await db.query(`
