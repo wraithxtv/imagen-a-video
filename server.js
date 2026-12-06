@@ -398,7 +398,7 @@ app.get("/api/status/:id", requireAuth, async (req, res) => {
   }
 
   try {
-    const result = await magicHour.v1.videoProjects.checkResults(id, {
+    const result = await magicHour.v1.videoProjects.checkResult({ id }, {
       waitForCompletion: false,
       downloadOutputs: false,
     });
