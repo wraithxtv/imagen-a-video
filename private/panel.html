@@ -103,7 +103,7 @@
         <div class="bar"><i></i></div>
       </div>
       <p id="msg" role="status" aria-live="polite"></p>
-      <a class="dl" id="dl" href="#" download target="_blank" rel="noopener">Descargar</a>
+      <a class="dl" id="dl" href="#" download="video-generado.mp4">Descargar MP4</a>
     </section>
   </div>
 </main>
@@ -248,7 +248,10 @@ form.addEventListener("submit", async (ev) => {
           el.src = s.url; el.alt = "Resultado";
         }
         $("screen").appendChild(el);
-        $("dl").href = s.url; $("dl").style.display = "inline-block";
+        $("dl").href = s.downloadUrl || s.url;
+        $("dl").setAttribute("download", "video-generado.mp4");
+        $("dl").textContent = "Descargar MP4";
+        $("dl").style.display = "inline-block";
         setMsg("Listo.");
         loadQuota();
         return;
