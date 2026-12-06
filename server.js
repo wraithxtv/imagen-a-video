@@ -4,10 +4,34 @@ import { fileURLToPath } from "node:url";
 import { randomBytes, createHmac, createHash, timingSafeEqual, scrypt } from "node:crypto";
 import { promisify } from "node:util";
 import pg from "pg";
+import multer from "multer";
+import { unlink } from "node:fs/promises";
+import { Client as MagicHourClient } from "magic-hour";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const PORT = process.env.PORT || 3000;
+
+// Magic Hour: la clave se configura en Render como MAGIC_HOUR_API_KEY.
+// Nunca pongas esta clave en el frontend ni la subas al repositorio.
+const MAGIC_HOUR_API_KEY = process.env.MAGIC_HOUR_API_KEY || "";
+const MAGIC_HOUR_MODEL = process.env.MAGIC_HOUR_MODEL || "ltx-2.5";
+const MAGIC_HOUR_RESOLUTION = process.env.MAGIC_HOUR_RESOLUTION || "480p";
+const magicHour = MAGIC_HOUR_API_KEY
+  ? new MagicHourClient({ token: MAGIC_HOUR_API_KEY })
+  : null;
+
+const imageUpload = multer({
+  dest: process.env.UPLOAD_TMP_DIR || "/tmp",
+  limits: { fileSize: 8 * 1024 * 1024, files: 1 },
+  fileFilter: (_req, file, cb) => {
+    const allowed = new Set(["image/jpeg", "image/png", "image/webp"]);
+    if (!allowed.has(file.mimetype)) {
+      return cb(new Error("Formato no válido. Usa JPG, PNG o WebP."));
+    }
+    cb(null, true);
+  },
+});
 
 /* ---------- Base de datos y cuentas ---------- */
 // DATABASE_URL: cadena de conexión de Postgres (Neon, Supabase o Render Postgres)
@@ -303,19 +327,115 @@ app.post("/api/checkout", requireAuth, async (req, res) => {
 });
 
 /* ---------- Generación MAGICHOUR ---------- */
-// La integración de generación se añadirá cuando se configure el proveedor elegido.
-// Estos endpoints se mantienen para que el frontend reciba un mensaje claro.
-app.post("/api/generate/:kind", requireAuth, (req, res) => {
-  res.status(503).json({
-    error: "La generación de MAGICHOUR todavía no está configurada."
+app.post("/api/generate/:kind", requireAuth, (req, res, next) => {
+  if (req.params.kind !== "video") {
+    return res.status(501).json({
+      error: "Esta herramienta todavía no está conectada a Magic Hour. Actualmente está habilitada Imagen a vídeo."
+    });
+  }
+  if (!magicHour) {
+    return res.status(503).json({
+      error: "Falta configurar MAGIC_HOUR_API_KEY en las variables de entorno de Render."
+    });
+  }
+  imageUpload.single("image")(req, res, async (uploadErr) => {
+    if (uploadErr) {
+      const message = uploadErr.code === "LIMIT_FILE_SIZE"
+        ? "La imagen supera el límite de 8 MB."
+        : uploadErr.message || "No se pudo recibir la imagen.";
+      return res.status(400).json({ error: message });
+    }
+
+    let tempPath = req.file?.path;
+    try {
+      if (!req.file) return res.status(400).json({ error: "Tienes que subir una imagen." });
+
+      const duration = Number(req.body?.duration || 5);
+      if (![5, 10, 15, 30].includes(duration)) {
+        return res.status(400).json({ error: "Duración no válida. Elige 5, 10, 15 o 30 segundos." });
+      }
+
+      // El SDK oficial sube el archivo a Magic Hour y devuelve su file_path.
+      const imageFilePath = await magicHour.v1.files.uploadFile(tempPath);
+      const created = await magicHour.v1.imageToVideo.create({
+        name: "Imagen a vídeo",
+        assets: { imageFilePath },
+        endSeconds: duration,
+        model: MAGIC_HOUR_MODEL,
+        resolution: MAGIC_HOUR_RESOLUTION,
+        style: { prompt: String(req.body?.prompt || "").trim() },
+      });
+
+      if (!created?.id) {
+        console.error("Magic Hour no devolvió un ID de proyecto:", created);
+        return res.status(502).json({ error: "Magic Hour no devolvió el identificador de la generación." });
+      }
+
+      res.status(202).json({ id: created.id, state: "processing" });
+    } catch (err) {
+      console.error("Magic Hour create:", err?.message || err);
+      const status = err?.status || err?.statusCode;
+      if (status === 401) {
+        return res.status(502).json({ error: "Magic Hour ha rechazado la clave API. Comprueba MAGIC_HOUR_API_KEY en Render." });
+      }
+      if (status === 402) {
+        return res.status(402).json({ error: "La cuenta de Magic Hour no tiene créditos suficientes o necesita un plan compatible." });
+      }
+      return res.status(502).json({ error: "No se pudo iniciar la generación en Magic Hour. Revisa los logs de Render para ver el detalle." });
+    } finally {
+      if (tempPath) await unlink(tempPath).catch(() => {});
+    }
   });
 });
 
-app.get("/api/status/:id", requireAuth, (req, res) => {
-  res.status(503).json({
-    state: "failed",
-    error: "El servicio de generación de MAGICHOUR todavía no está configurado."
-  });
+app.get("/api/status/:id", requireAuth, async (req, res) => {
+  if (!magicHour) {
+    return res.status(503).json({ state: "failed", error: "Falta configurar MAGIC_HOUR_API_KEY en Render." });
+  }
+  const id = String(req.params.id || "");
+  if (!id || id.length > 200 || !/^[a-zA-Z0-9_-]+$/.test(id)) {
+    return res.status(400).json({ state: "failed", error: "Identificador de generación no válido." });
+  }
+
+  try {
+    const result = await magicHour.v1.videoProjects.checkResults(id, {
+      waitForCompletion: false,
+      downloadOutputs: false,
+    });
+
+    const status = String(result?.status || result?.state || "").toLowerCase();
+    if (["complete", "completed", "success", "succeeded"].includes(status)) {
+      const downloads = result?.downloads;
+      let url = "";
+      if (Array.isArray(downloads)) {
+        const first = downloads[0];
+        url = typeof first === "string" ? first : (first?.url || first?.downloadUrl || first?.download_url || "");
+      } else if (typeof downloads === "string") {
+        url = downloads;
+      } else if (downloads && typeof downloads === "object") {
+        url = downloads.url || downloads.downloadUrl || downloads.download_url || "";
+      }
+      if (!url && result?.output) url = result.output.url || "";
+      if (!url) {
+        return res.json({ state: "processing" });
+      }
+      return res.json({ state: "done", type: "video", url });
+    }
+
+    if (["error", "failed", "canceled", "cancelled"].includes(status)) {
+      return res.json({
+        state: "failed",
+        error: result?.error?.message || result?.error || "Magic Hour no pudo completar el vídeo.",
+      });
+    }
+    return res.json({ state: "processing" });
+  } catch (err) {
+    console.error("Magic Hour status:", err?.message || err);
+    return res.status(502).json({
+      state: "processing",
+      error: "No se pudo consultar el estado ahora mismo. Vuelve a intentarlo en unos segundos.",
+    });
+  }
 });
 
 await db.query(`
