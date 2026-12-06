@@ -371,8 +371,8 @@ app.post("/api/generate/:kind", requireAuth, (req, res, next) => {
       if (!req.file) return res.status(400).json({ error: "Tienes que subir una imagen." });
 
       const duration = Number(req.body?.duration || 5);
-      if (![5, 10, 15, 30].includes(duration)) {
-        return res.status(400).json({ error: "Duración no válida. Elige 5, 10, 15 o 30 segundos." });
+      if (![5, 10, 15, 30, 60].includes(duration)) {
+        return res.status(400).json({ error: "Duración no válida. Elige 5, 10, 15, 30 o 60 segundos." });
       }
 
       // El SDK oficial sube el archivo a Magic Hour y devuelve su file_path.
