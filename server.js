@@ -11,8 +11,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 3000;
 
 // Seedance API (seedanceapi.org): Seedance 2.5 / 2.5 Flash. Clave en https://seedanceapi.org/dashboard/api-keys
-const SEEDANCE_BASE = process.env.SEEDANCE_API_BASE || "https://seedanceapi.org/v3";
-const SEEDANCE_KEY = process.env.SEEDANCE_API_KEY;
+const SEEDANCE_BASE = process.env.MAGICHOUR_API_BASE || "https://api.magichour.ai/v1/account";
+const SEEDANCE_KEY = process.env.MAGICHOUR_API_KEY;
 
 // Los vídeos se generan con sonido. Este texto se añade al prompt para que el audio
 // suene real (ambiente, efectos y voces naturales), sin música de fondo.
