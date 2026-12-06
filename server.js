@@ -6,6 +6,9 @@ import { promisify } from "node:util";
 import pg from "pg";
 import multer from "multer";
 import { unlink } from "node:fs/promises";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { randomUUID } from "node:crypto";
 import { Client as MagicHourClient } from "magic-hour";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -21,8 +24,25 @@ const magicHour = MAGIC_HOUR_API_KEY
   ? new MagicHourClient({ token: MAGIC_HOUR_API_KEY })
   : null;
 
+// URLs temporales de resultados completados, asociadas a IDs de generación.
+const completedVideoUrls = new Map();
+
 const imageUpload = multer({
-  dest: process.env.UPLOAD_TMP_DIR || "/tmp",
+  // Magic Hour detecta el tipo de archivo por su extensión. No usar `dest`
+  // directamente: Multer crea nombres temporales sin extensión.
+  storage: multer.diskStorage({
+    destination: process.env.UPLOAD_TMP_DIR || "/tmp",
+    filename: (_req, file, cb) => {
+      const extensionByMime = {
+        "image/jpeg": ".jpg",
+        "image/png": ".png",
+        "image/webp": ".webp",
+      };
+      const extension = extensionByMime[file.mimetype];
+      if (!extension) return cb(new Error("Formato no válido. Usa JPG, PNG o WebP."));
+      cb(null, `${randomUUID()}${extension}`);
+    },
+  }),
   limits: { fileSize: 8 * 1024 * 1024, files: 1 },
   fileFilter: (_req, file, cb) => {
     const allowed = new Set(["image/jpeg", "image/png", "image/webp"]);
@@ -419,7 +439,12 @@ app.get("/api/status/:id", requireAuth, async (req, res) => {
       if (!url) {
         return res.json({ state: "processing" });
       }
-      return res.json({ state: "done", type: "video", url });
+      completedVideoUrls.set(id, url);
+      if (completedVideoUrls.size > 500) {
+        const oldestId = completedVideoUrls.keys().next().value;
+        completedVideoUrls.delete(oldestId);
+      }
+      return res.json({ state: "done", type: "video", url, downloadUrl: `/api/download/${encodeURIComponent(id)}` });
     }
 
     if (["error", "failed", "canceled", "cancelled"].includes(status)) {
@@ -456,5 +481,43 @@ await db.query(`
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
   )
 `);
+
+
+// Descarga desde el mismo dominio para forzar el nombre del archivo MP4.
+app.get("/api/download/:id", requireAuth, async (req, res) => {
+  const id = String(req.params.id || "");
+  if (!id || id.length > 200 || !/^[a-zA-Z0-9_-]+$/.test(id)) {
+    return res.status(400).json({ error: "Identificador de vídeo no válido." });
+  }
+  const sourceUrl = completedVideoUrls.get(id);
+  if (!sourceUrl) {
+    return res.status(404).json({ error: "El enlace de descarga ha caducado o el vídeo ya no está disponible. Vuelve a generar el vídeo." });
+  }
+  try {
+    const parsed = new URL(sourceUrl);
+    if (parsed.protocol !== "https:") return res.status(502).json({ error: "Magic Hour devolvió un enlace no seguro." });
+    const upstream = await fetch(parsed, { redirect: "follow" });
+    if (!upstream.ok || !upstream.body) {
+      console.error("Magic Hour download:", upstream.status, upstream.statusText);
+      return res.status(502).json({ error: "No se pudo descargar el vídeo desde Magic Hour." });
+    }
+    const contentType = (upstream.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+    if (contentType && !contentType.startsWith("video/") && contentType !== "application/octet-stream") {
+      return res.status(502).json({ error: "El archivo devuelto por Magic Hour no es un vídeo." });
+    }
+    const mp4 = contentType === "video/mp4" || contentType === "application/octet-stream" || !contentType;
+    res.setHeader("Content-Type", mp4 ? "video/mp4" : contentType);
+    res.setHeader("Content-Disposition", `attachment; filename="${mp4 ? "video-generado.mp4" : "video-generado"}"`);
+    res.setHeader("Cache-Control", "private, no-store");
+    const length = upstream.headers.get("content-length");
+    if (length) res.setHeader("Content-Length", length);
+    await pipeline(Readable.fromWeb(upstream.body), res);
+  } catch (err) {
+    console.error("Magic Hour download proxy:", err?.message || err);
+    if (!res.headersSent) res.status(502).json({ error: "Error al preparar la descarga del vídeo." });
+    else res.destroy(err);
+  }
+});
+
 
 app.listen(PORT, () => console.log(`Listo en http://localhost:${PORT}`));
