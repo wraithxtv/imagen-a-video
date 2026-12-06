@@ -393,26 +393,37 @@ app.post("/api/generate/:kind", requireAuth, (req, res, next) => {
 
       res.status(202).json({ id: created.id, state: "processing" });
     } catch (err) {
-      // Registra el detalle de la respuesta de Magic Hour sin imprimir claves
-      // API, cabeceras de autorización ni la configuración completa de la petición.
+      // Magic Hour puede devolver el cuerpo HTTP como un Readable stream.
+      // Lo leemos para registrar el mensaje real, sin mostrar credenciales.
       const response = err?.response;
-      const responseBody =
-        response?.data ??
-        response?.body ??
-        err?.body ??
-        err?.details ??
-        null;
+      let responseBody = response?.data ?? err?.body ?? err?.details ?? null;
 
-      let safeResponseBody = responseBody;
-      if (typeof safeResponseBody === "string") {
-        safeResponseBody = safeResponseBody.slice(0, 4000);
-      } else if (safeResponseBody !== null) {
+      if (
+        responseBody == null &&
+        response?.body &&
+        typeof response.body[Symbol.asyncIterator] === "function"
+      ) {
         try {
-          safeResponseBody = JSON.parse(JSON.stringify(safeResponseBody));
-        } catch {
-          safeResponseBody = String(safeResponseBody).slice(0, 4000);
+          const chunks = [];
+          let total = 0;
+          for await (const chunk of response.body) {
+            const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            const take = Math.min(b.length, 8000 - total);
+            if (take > 0) chunks.push(b.subarray(0, take));
+            total += take;
+            if (total >= 8000) break;
+          }
+          const raw = Buffer.concat(chunks).toString("utf8").trim();
+          if (raw) {
+            try { responseBody = JSON.parse(raw); }
+            catch { responseBody = raw; }
+          }
+        } catch (readErr) {
+          responseBody = { readError: readErr?.message || String(readErr) };
         }
       }
+
+      if (typeof responseBody === "string") responseBody = responseBody.slice(0, 8000);
 
       console.error("Magic Hour create:", {
         message: err?.message || String(err),
@@ -420,7 +431,7 @@ app.post("/api/generate/:kind", requireAuth, (req, res, next) => {
         statusCode: err?.statusCode,
         code: err?.code,
         responseStatus: response?.status,
-        responseBody: safeResponseBody,
+        responseBody,
         requestId:
           response?.headers?.["x-request-id"] ||
           response?.headers?.["request-id"] ||
