@@ -393,8 +393,42 @@ app.post("/api/generate/:kind", requireAuth, (req, res, next) => {
 
       res.status(202).json({ id: created.id, state: "processing" });
     } catch (err) {
-      console.error("Magic Hour create:", err?.message || err);
-      const status = err?.status || err?.statusCode;
+      // Registra el detalle de la respuesta de Magic Hour sin imprimir claves
+      // API, cabeceras de autorización ni la configuración completa de la petición.
+      const response = err?.response;
+      const responseBody =
+        response?.data ??
+        response?.body ??
+        err?.body ??
+        err?.details ??
+        null;
+
+      let safeResponseBody = responseBody;
+      if (typeof safeResponseBody === "string") {
+        safeResponseBody = safeResponseBody.slice(0, 4000);
+      } else if (safeResponseBody !== null) {
+        try {
+          safeResponseBody = JSON.parse(JSON.stringify(safeResponseBody));
+        } catch {
+          safeResponseBody = String(safeResponseBody).slice(0, 4000);
+        }
+      }
+
+      console.error("Magic Hour create:", {
+        message: err?.message || String(err),
+        status: err?.status || err?.statusCode || response?.status,
+        statusCode: err?.statusCode,
+        code: err?.code,
+        responseStatus: response?.status,
+        responseBody: safeResponseBody,
+        requestId:
+          response?.headers?.["x-request-id"] ||
+          response?.headers?.["request-id"] ||
+          response?.headers?.["x-correlation-id"] ||
+          null
+      });
+
+      const status = err?.status || err?.statusCode || response?.status;
       if (status === 401) {
         return res.status(502).json({ error: "Magic Hour ha rechazado la clave API. Comprueba MAGIC_HOUR_API_KEY en Render." });
       }
