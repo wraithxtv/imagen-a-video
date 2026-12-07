@@ -19,6 +19,9 @@
 .history-details time,.history-state { color:var(--muted,#94a3b8); font-size:.82rem; }
 .history-details p { margin:4px 0; overflow-wrap:anywhere; }
 .history-video { width:100%; max-height:260px; background:#000; border-radius:10px; }
+.history-delete { align-self:flex-start; border:1px solid rgba(248,113,113,.38); border-radius:9px; padding:8px 11px; background:rgba(127,29,29,.18); color:#fecaca; font:inherit; cursor:pointer; }
+.history-delete:hover { background:rgba(127,29,29,.32); }
+.history-delete:disabled { opacity:.6; cursor:wait; }
 
 </style>
 <link rel="manifest" href="/manifest.webmanifest">
@@ -281,6 +284,28 @@ async function loadHistory() {
         download.href = `/api/download/${encodeURIComponent(item.id)}`;
         download.textContent = "Descargar MP4";
         card.append(download);
+      }
+
+      if (!["processing", "queued", "running"].includes(item.status)) {
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "history-delete";
+        remove.textContent = "Borrar";
+        remove.setAttribute("aria-label", `Borrar ${title.textContent} del historial`);
+        remove.addEventListener("click", async () => {
+          if (!window.confirm("¿Borrar esta creación y su vídeo guardado? Esta acción no se puede deshacer.")) return;
+          remove.disabled = true;
+          try {
+            const response = await fetch(`/api/history/${encodeURIComponent(item.id)}`, { method: "DELETE" });
+            const result = await response.json().catch(() => ({}));
+            if (!response.ok) throw new Error(result.error || "No se pudo borrar esta creación.");
+            await loadHistory();
+          } catch (err) {
+            $("historyMsg").textContent = err.message || "No se pudo borrar esta creación.";
+            remove.disabled = false;
+          }
+        });
+        card.append(remove);
       }
       list.append(card);
     }
