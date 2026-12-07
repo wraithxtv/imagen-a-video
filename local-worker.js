@@ -81,11 +81,16 @@ async function apiWorkflow() {
     const graph = Array.isArray(entry.prompt) ? entry.prompt[2] : null;
     if (!graph || typeof graph !== "object") continue;
     const nodes = Object.values(graph);
-    if (nodes.some((node) => node.class_type === "MiniMaxH3ImageToVideo") && nodes.some((node) => node.class_type === "SaveVideo")) {
+    const generator = nodes.find((node) => node.class_type === "MiniMaxH3ImageToVideo");
+    const imageLink = generator?.inputs?.first_frame;
+    const hasImageInput = Array.isArray(imageLink)
+      ? graph[String(imageLink[0])]?.class_type === "LoadImage"
+      : nodes.some((node) => node.class_type === "LoadImage");
+    if (generator && hasImageInput && nodes.some((node) => node.class_type === "SaveVideo")) {
       return structuredClone(graph);
     }
   }
-  throw new Error("No encuentro un flujo API MiniMax H3 completado en el historial de ComfyUI.");
+  throw new Error("No encuentro un flujo API MiniMax H3 de imagen a vídeo completado en el historial de ComfyUI.");
 }
 
 async function makeWorkflow(job, imageName) {
