@@ -391,6 +391,12 @@ app.post("/api/generate/:kind", requireAuth, (req, res, next) => {
         return res.status(502).json({ error: "Magic Hour no devolvió el identificador de la generación." });
       }
 
+      await db.query(
+        `INSERT INTO generation_history (generation_id, email, kind, prompt, duration, status)
+         VALUES ($1, $2, 'video', $3, $4, 'processing')
+         ON CONFLICT (generation_id) DO NOTHING`,
+        [created.id, req.user, String(req.body?.prompt || "").trim(), duration]
+      );
       res.status(202).json({ id: created.id, state: "processing" });
     } catch (err) {
       // Magic Hour puede devolver el cuerpo HTTP como un Readable stream.
@@ -453,6 +459,28 @@ app.post("/api/generate/:kind", requireAuth, (req, res, next) => {
   });
 });
 
+app.get("/api/history", requireAuth, async (req, res) => {
+  try {
+    const result = await db.query(
+      `SELECT generation_id, kind, prompt, duration, status, output_url, created_at
+       FROM generation_history WHERE email = $1 ORDER BY created_at DESC LIMIT 50`,
+      [req.user]
+    );
+    res.json({ items: result.rows.map((row) => ({
+      id: row.generation_id,
+      kind: row.kind,
+      prompt: row.prompt,
+      duration: row.duration,
+      status: row.status,
+      outputUrl: row.output_url,
+      createdAt: row.created_at,
+    })) });
+  } catch (err) {
+    console.error("History:", err?.message || err);
+    res.status(500).json({ error: "No se pudo cargar el historial." });
+  }
+});
+
 app.get("/api/status/:id", requireAuth, async (req, res) => {
   if (!magicHour) {
     return res.status(503).json({ state: "failed", error: "Falta configurar MAGIC_HOUR_API_KEY en Render." });
@@ -463,6 +491,11 @@ app.get("/api/status/:id", requireAuth, async (req, res) => {
   }
 
   try {
+    const owned = await db.query(
+      "SELECT generation_id FROM generation_history WHERE generation_id = $1 AND email = $2",
+      [id, req.user]
+    );
+    if (!owned.rowCount) return res.status(404).json({ state: "failed", error: "No se encontró esta creación en tu historial." });
     const result = await magicHour.v1.videoProjects.checkResult({ id }, {
       waitForCompletion: false,
       downloadOutputs: false,
@@ -484,6 +517,10 @@ app.get("/api/status/:id", requireAuth, async (req, res) => {
       if (!url) {
         return res.json({ state: "processing" });
       }
+      await db.query(
+        "UPDATE generation_history SET status = 'done', output_url = $2, updated_at = now() WHERE generation_id = $1 AND email = $3",
+        [id, url, req.user]
+      );
       completedVideoUrls.set(id, url);
       if (completedVideoUrls.size > 500) {
         const oldestId = completedVideoUrls.keys().next().value;
@@ -493,6 +530,10 @@ app.get("/api/status/:id", requireAuth, async (req, res) => {
     }
 
     if (["error", "failed", "canceled", "cancelled"].includes(status)) {
+      await db.query(
+        "UPDATE generation_history SET status = 'failed', updated_at = now() WHERE generation_id = $1 AND email = $2",
+        [id, req.user]
+      );
       return res.json({
         state: "failed",
         error: result?.error?.message || result?.error || "Magic Hour no pudo completar el vídeo.",
@@ -519,6 +560,20 @@ await db.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS credits INTEGER NOT N
 await db.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS free_used BOOLEAN NOT NULL DEFAULT false");
 await db.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS ip_hash TEXT");
 await db.query(`
+  CREATE TABLE IF NOT EXISTS generation_history (
+    generation_id TEXT PRIMARY KEY,
+    email TEXT NOT NULL REFERENCES users(email) ON DELETE CASCADE,
+    kind TEXT NOT NULL DEFAULT 'video',
+    prompt TEXT NOT NULL DEFAULT '',
+    duration INTEGER,
+    status TEXT NOT NULL DEFAULT 'processing',
+    output_url TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )
+`);
+await db.query("CREATE INDEX IF NOT EXISTS generation_history_email_created_idx ON generation_history (email, created_at DESC)");
+await db.query(`
   CREATE TABLE IF NOT EXISTS payments (
     session_id TEXT PRIMARY KEY,
     email TEXT NOT NULL,
@@ -534,7 +589,11 @@ app.get("/api/download/:id", requireAuth, async (req, res) => {
   if (!id || id.length > 200 || !/^[a-zA-Z0-9_-]+$/.test(id)) {
     return res.status(400).json({ error: "Identificador de vídeo no válido." });
   }
-  const sourceUrl = completedVideoUrls.get(id);
+  const saved = await db.query(
+    "SELECT output_url FROM generation_history WHERE generation_id = $1 AND email = $2 AND status = 'done'",
+    [id, req.user]
+  );
+  const sourceUrl = completedVideoUrls.get(id) || saved.rows[0]?.output_url;
   if (!sourceUrl) {
     return res.status(404).json({ error: "El enlace de descarga ha caducado o el vídeo ya no está disponible. Vuelve a generar el vídeo." });
   }
