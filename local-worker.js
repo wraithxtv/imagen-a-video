@@ -90,17 +90,29 @@ async function apiWorkflow() {
 
 async function makeWorkflow(job, imageName) {
   const graph = await apiWorkflow();
-  const nodes = Object.values(graph);
-  const imageNode = nodes.find((node) => node.class_type === "LoadImage" && typeof node.inputs?.image === "string");
-  const generator = nodes.find((node) => node.class_type === "MiniMaxH3ImageToVideo");
-  const save = nodes.find((node) => node.class_type === "SaveVideo");
-  const durationNode = nodes.find((node) => node.class_type === "PrimitiveFloat" && node.inputs && Number.isFinite(Number(node.inputs.value)));
-  if (!imageNode || !generator || !save || !durationNode) {
-    throw new Error("El flujo API no tiene los nodos de imagen, duración y guardado que espera KRYVEX.");
+  const nodes = Object.entries(graph);
+  const generatorEntry = nodes.find(([, node]) => node.class_type === "MiniMaxH3ImageToVideo");
+  const saveEntry = nodes.find(([, node]) => node.class_type === "SaveVideo");
+  const generator = generatorEntry?.[1];
+  const save = saveEntry?.[1];
+  const imageSource = Array.isArray(generator?.inputs?.first_frame)
+    ? graph[String(generator.inputs.first_frame[0])]
+    : null;
+  const imageEntry = imageSource?.class_type === "LoadImage"
+    ? [String(generator.inputs.first_frame[0]), imageSource]
+    : nodes.find(([, node]) => node.class_type === "LoadImage" && typeof node.inputs?.image === "string");
+  const imageNode = imageEntry?.[1];
+  if (!generator || !save || !imageNode || typeof generator.inputs?.prompt !== "string") {
+    const types = [...new Set(nodes.map(([, node]) => node?.class_type).filter(Boolean))].sort();
+    throw new Error(`El flujo API MiniMax H3 no tiene una conexión válida de imagen, generador o guardado. Nodos detectados: ${types.join(", ")}`);
   }
   imageNode.inputs.image = imageName;
   generator.inputs.prompt = String(job.prompt || "").slice(0, 500);
-  durationNode.inputs.value = Math.max(5, Math.min(15, Number(job.duration || 5)));
+  const seconds = Math.max(5, Math.min(15, Number(job.duration || 5)));
+  const baseFrames = Math.max(5, Math.round(seconds * 24));
+  // MiniMax H3 needs frame counts in the 17k+5 sequence. Setting the generator
+  // input directly also works when ComfyUI exports its duration UI as a subgraph.
+  generator.inputs.length = baseFrames + (5 - (baseFrames % 17) + 17) % 17;
   save.inputs.filename_prefix = `kryvex/${job.id}`;
   return graph;
 }
@@ -171,3 +183,4 @@ for (;;) {
     await delay(Math.max(pollMs, 10_000));
   }
 }
+
