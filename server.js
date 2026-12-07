@@ -546,6 +546,51 @@ app.get("/api/history", requireAuth, async (req, res) => {
   }
 });
 
+
+app.delete("/api/history/:id", requireAuth, async (req, res) => {
+  const id = String(req.params.id || "");
+  if (!id || id.length > 200 || !/^[a-zA-Z0-9_-]+$/.test(id)) {
+    return res.status(400).json({ error: "Identificador de creación no válido." });
+  }
+
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const owned = await client.query(
+      `SELECT h.status, j.status AS local_status
+       FROM generation_history h
+       LEFT JOIN local_video_jobs j ON j.generation_id = h.generation_id
+       WHERE h.generation_id = $1 AND h.email = $2
+       FOR UPDATE OF h`,
+      [id, req.user]
+    );
+    if (!owned.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "No se encontró esta creación en tu historial." });
+    }
+
+    const item = owned.rows[0];
+    if (item.status === "processing" || ["queued", "running"].includes(item.local_status)) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "No puedes borrar una creación mientras se está generando." });
+    }
+
+    await client.query(
+      "DELETE FROM generation_history WHERE generation_id = $1 AND email = $2",
+      [id, req.user]
+    );
+    await client.query("COMMIT");
+    completedVideoUrls.delete(id);
+    res.json({ ok: true });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("History delete:", err?.message || err);
+    res.status(500).json({ error: "No se pudo borrar esta creación." });
+  } finally {
+    client.release();
+  }
+});
+
 app.get("/api/status/:id", requireAuth, async (req, res) => {
   const id = String(req.params.id || "");
   if (!id || id.length > 200 || !/^[a-zA-Z0-9_-]+$/.test(id)) {
