@@ -9,6 +9,18 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/style.css">
+<style>
+/* Historial de creaciones */
+.history-card { margin-top: 22px; }
+.history-heading { display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap; }
+.history-list { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:14px; margin-top:14px; }
+.history-item { min-width:0; border:1px solid rgba(148,163,184,.22); border-radius:14px; padding:14px; background:rgba(255,255,255,.025); display:flex; flex-direction:column; gap:12px; }
+.history-details { display:flex; flex-direction:column; gap:6px; min-width:0; }
+.history-details time,.history-state { color:var(--muted,#94a3b8); font-size:.82rem; }
+.history-details p { margin:4px 0; overflow-wrap:anywhere; }
+.history-video { width:100%; max-height:260px; background:#000; border-radius:10px; }
+
+</style>
 <link rel="manifest" href="/manifest.webmanifest">
 <meta name="theme-color" content="#060b14">
 <meta name="mobile-web-app-capable" content="yes">
@@ -108,6 +120,19 @@
   </div>
 </main>
 
+
+  <section class="panel-card history-card" aria-labelledby="historyTitle">
+    <div class="history-heading">
+      <div>
+        <h2 id="historyTitle">Historial de creaciones</h2>
+        <p class="sub">Tus vídeos generados quedan asociados a tu cuenta.</p>
+      </div>
+      <button class="nav-btn" id="refreshHistory" type="button">Actualizar</button>
+    </div>
+    <p id="historyMsg" role="status" aria-live="polite">Cargando historial…</p>
+    <div id="historyList" class="history-list"></div>
+  </section>
+
 <footer class="footer">
   <div class="container">wraithx.ai © 2026. Uso gratuito con límites diarios. Usa solo imágenes sobre las que tengas permiso.</div>
 </footer>
@@ -200,6 +225,60 @@ async function loadQuota() {
   }
 }
 
+
+async function loadHistory() {
+  const list = $("historyList");
+  const msg = $("historyMsg");
+  if (!list || !msg) return;
+  msg.textContent = "Cargando historial…";
+  try {
+    const res = await fetch("/api/history", { cache: "no-store" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "No se pudo cargar el historial.");
+    list.replaceChildren();
+    if (!data.items?.length) {
+      msg.textContent = "Todavía no tienes creaciones guardadas.";
+      return;
+    }
+    msg.textContent = `${data.items.length} creación(es) recientes.`;
+    for (const item of data.items) {
+      const card = document.createElement("article");
+      card.className = "history-item";
+      const details = document.createElement("div");
+      details.className = "history-details";
+      const title = document.createElement("strong");
+      title.textContent = item.kind === "video" ? "Vídeo" : item.kind;
+      const date = document.createElement("time");
+      date.textContent = item.createdAt ? new Date(item.createdAt).toLocaleString("es-ES") : "";
+      const prompt = document.createElement("p");
+      prompt.textContent = item.prompt || "Sin descripción";
+      const state = document.createElement("span");
+      state.className = "history-state";
+      state.textContent = item.status === "done" ? "Completado" : item.status === "failed" ? "Fallido" : "En proceso";
+      details.append(title, date, prompt, state);
+      card.append(details);
+      if (item.status === "done" && item.outputUrl) {
+        const video = document.createElement("video");
+        video.src = item.outputUrl;
+        video.controls = true;
+        video.preload = "metadata";
+        video.playsInline = true;
+        video.className = "history-video";
+        card.append(video);
+        const download = document.createElement("a");
+        download.className = "dl";
+        download.href = `/api/download/${encodeURIComponent(item.id)}`;
+        download.textContent = "Descargar MP4";
+        card.append(download);
+      }
+      list.append(card);
+    }
+  } catch (err) {
+    msg.textContent = err.message || "No se pudo cargar el historial.";
+  }
+}
+$("refreshHistory")?.addEventListener("click", loadHistory);
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const REQUIRED = { video: ["image"], image: [], faceswap: ["target", "face"] };
 
@@ -252,8 +331,9 @@ form.addEventListener("submit", async (ev) => {
         $("dl").setAttribute("download", "video-generado.mp4");
         $("dl").textContent = "Descargar MP4";
         $("dl").style.display = "inline-block";
-        setMsg("Listo.");
+        setMsg("Listo. Vídeo guardado en tu historial.");
         loadQuota();
+        loadHistory();
         return;
       }
       if (s.state === "failed") throw new Error(s.error || "La generación falló.");
@@ -269,6 +349,7 @@ form.addEventListener("submit", async (ev) => {
 
 selectTool("video");
 loadQuota();
+loadHistory();
 </script>
 <script>if ("serviceWorker" in navigator) { window.addEventListener("load", () => navigator.serviceWorker.register("/sw.js").catch(() => {})); }</script>
 </body>
