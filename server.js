@@ -5,7 +5,7 @@ import { randomBytes, createHmac, createHash, timingSafeEqual, scrypt } from "no
 import { promisify } from "node:util";
 import pg from "pg";
 import multer from "multer";
-import { unlink } from "node:fs/promises";
+import { readFile, unlink } from "node:fs/promises";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { randomUUID } from "node:crypto";
@@ -23,6 +23,11 @@ const MAGIC_HOUR_RESOLUTION = process.env.MAGIC_HOUR_RESOLUTION || "480p";
 const magicHour = MAGIC_HOUR_API_KEY
   ? new MagicHourClient({ token: MAGIC_HOUR_API_KEY })
   : null;
+
+// The optional local worker polls this app over HTTPS. ComfyUI stays bound to loopback.
+const LOCAL_COMFY_ENABLED = process.env.LOCAL_COMFY_ENABLED === "true";
+const LOCAL_WORKER_TOKEN = process.env.LOCAL_WORKER_TOKEN || "";
+const LOCAL_VIDEO_CREDIT_COST = Number(process.env.LOCAL_VIDEO_CREDIT_COST || 0);
 
 // URLs temporales de resultados completados, asociadas a IDs de generación.
 const completedVideoUrls = new Map();
@@ -161,6 +166,16 @@ async function requireAuth(req, res, next) {
   }
 }
 
+function requireLocalWorker(req, res, next) {
+  if (!LOCAL_WORKER_TOKEN) return res.status(503).json({ error: "El worker local no está configurado." });
+  const authorization = String(req.get("authorization") || "");
+  const supplied = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
+  if (!supplied || !safeEqual(supplied, LOCAL_WORKER_TOKEN)) {
+    return res.status(401).json({ error: "Worker no autorizado." });
+  }
+  next();
+}
+
 /* ---------- Límites ---------- */
 function makeLimiter(max, windowMs) {
   const hits = new Map();
@@ -296,6 +311,9 @@ app.get("/api/me", requireAuth, async (req, res) => {
       email: req.user,
       admin: ADMINS.has(req.user),
       credits: r.rows[0]?.credits ?? 0,
+      localVideo: LOCAL_COMFY_ENABLED && Boolean(LOCAL_WORKER_TOKEN),
+      videoProvider: LOCAL_COMFY_ENABLED && LOCAL_WORKER_TOKEN ? "local" : magicHour ? "magic-hour" : "unconfigured",
+      maxDuration: LOCAL_COMFY_ENABLED ? 15 : 60,
       free: await freeAvailable(req.user),
       costs: {},
       videoOptions: [],
@@ -353,7 +371,10 @@ app.post("/api/generate/:kind", requireAuth, (req, res, next) => {
       error: "Esta herramienta todavía no está conectada a Magic Hour. Actualmente está habilitada Imagen a vídeo."
     });
   }
-  if (!magicHour) {
+  if (LOCAL_COMFY_ENABLED && !LOCAL_WORKER_TOKEN) {
+    return res.status(503).json({ error: "Falta configurar el acceso autenticado del worker local." });
+  }
+  if (!LOCAL_COMFY_ENABLED && !magicHour) {
     return res.status(503).json({
       error: "Falta configurar MAGIC_HOUR_API_KEY en las variables de entorno de Render."
     });
@@ -373,6 +394,47 @@ app.post("/api/generate/:kind", requireAuth, (req, res, next) => {
       const duration = Number(req.body?.duration || 5);
       if (![5, 10, 15, 30, 60].includes(duration)) {
         return res.status(400).json({ error: "Duración no válida. Elige 5, 10, 15, 30 o 60 segundos." });
+      }
+
+      if (LOCAL_COMFY_ENABLED) {
+        if (duration > 15) return res.status(400).json({ error: "El flujo MiniMax H3 local admite hasta 15 segundos." });
+        const charged = ADMINS.has(req.user) ? 0 : LOCAL_VIDEO_CREDIT_COST;
+        if (!ADMINS.has(req.user) && (!Number.isSafeInteger(charged) || charged < 1)) {
+          return res.status(503).json({ error: "El coste de créditos para vídeo local aún no está configurado." });
+        }
+
+        const client = await db.connect();
+        const jobId = randomUUID();
+        try {
+          await client.query("BEGIN");
+          if (charged > 0) {
+            const debit = await client.query(
+              "UPDATE users SET credits = credits - $2 WHERE email = $1 AND credits >= $2 RETURNING credits",
+              [req.user, charged]
+            );
+            if (!debit.rowCount) {
+              await client.query("ROLLBACK");
+              return res.status(402).json({ error: "No tienes créditos suficientes para esta generación." });
+            }
+          }
+          await client.query(
+            `INSERT INTO generation_history (generation_id, email, kind, prompt, duration, status)
+             VALUES ($1, $2, 'video', $3, $4, 'processing')`,
+            [jobId, req.user, String(req.body?.prompt || "").trim(), duration]
+          );
+          await client.query(
+            `INSERT INTO local_video_jobs (generation_id, input_image, input_mime, credits_charged)
+             VALUES ($1, $2, $3, $4)`,
+            [jobId, await readFile(tempPath), req.file.mimetype, charged]
+          );
+          await client.query("COMMIT");
+          return res.status(202).json({ id: jobId, state: "processing" });
+        } catch (err) {
+          await client.query("ROLLBACK").catch(() => {});
+          throw err;
+        } finally {
+          client.release();
+        }
       }
 
       // El SDK oficial sube el archivo a Magic Hour y devuelve su file_path.
@@ -462,8 +524,11 @@ app.post("/api/generate/:kind", requireAuth, (req, res, next) => {
 app.get("/api/history", requireAuth, async (req, res) => {
   try {
     const result = await db.query(
-      `SELECT generation_id, kind, prompt, duration, status, output_url, created_at
-       FROM generation_history WHERE email = $1 ORDER BY created_at DESC LIMIT 50`,
+      `SELECT h.generation_id, h.kind, h.prompt, h.duration, h.status, h.output_url, h.created_at,
+              j.status AS local_status
+       FROM generation_history h
+       LEFT JOIN local_video_jobs j ON j.generation_id = h.generation_id
+       WHERE h.email = $1 ORDER BY h.created_at DESC LIMIT 50`,
       [req.user]
     );
     res.json({ items: result.rows.map((row) => ({
@@ -471,8 +536,8 @@ app.get("/api/history", requireAuth, async (req, res) => {
       kind: row.kind,
       prompt: row.prompt,
       duration: row.duration,
-      status: row.status,
-      outputUrl: row.output_url,
+      status: row.local_status || row.status,
+      outputUrl: row.local_status === "done" ? `/api/stream/${encodeURIComponent(row.generation_id)}` : row.output_url,
       createdAt: row.created_at,
     })) });
   } catch (err) {
@@ -482,9 +547,6 @@ app.get("/api/history", requireAuth, async (req, res) => {
 });
 
 app.get("/api/status/:id", requireAuth, async (req, res) => {
-  if (!magicHour) {
-    return res.status(503).json({ state: "failed", error: "Falta configurar MAGIC_HOUR_API_KEY en Render." });
-  }
   const id = String(req.params.id || "");
   if (!id || id.length > 200 || !/^[a-zA-Z0-9_-]+$/.test(id)) {
     return res.status(400).json({ state: "failed", error: "Identificador de generación no válido." });
@@ -496,6 +558,24 @@ app.get("/api/status/:id", requireAuth, async (req, res) => {
       [id, req.user]
     );
     if (!owned.rowCount) return res.status(404).json({ state: "failed", error: "No se encontró esta creación en tu historial." });
+
+    const localJob = await db.query(
+      "SELECT status, error_message FROM local_video_jobs WHERE generation_id = $1",
+      [id]
+    );
+    if (localJob.rowCount) {
+      const job = localJob.rows[0];
+      if (job.status === "done") {
+        const url = `/api/stream/${encodeURIComponent(id)}`;
+        return res.json({ state: "done", type: "video", url, downloadUrl: `/api/download/${encodeURIComponent(id)}` });
+      }
+      if (job.status === "failed") return res.json({ state: "failed", error: job.error_message || "La generación local falló." });
+      return res.json({ state: "processing" });
+    }
+
+    if (!magicHour) {
+      return res.status(503).json({ state: "failed", error: "Falta configurar MAGIC_HOUR_API_KEY en Render." });
+    }
     const result = await magicHour.v1.videoProjects.checkResult({ id }, {
       waitForCompletion: false,
       downloadOutputs: false,
@@ -574,6 +654,20 @@ await db.query(`
 `);
 await db.query("CREATE INDEX IF NOT EXISTS generation_history_email_created_idx ON generation_history (email, created_at DESC)");
 await db.query(`
+  CREATE TABLE IF NOT EXISTS local_video_jobs (
+    generation_id TEXT PRIMARY KEY REFERENCES generation_history(generation_id) ON DELETE CASCADE,
+    input_image BYTEA,
+    input_mime TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'done', 'failed')),
+    output_data BYTEA,
+    error_message TEXT,
+    credits_charged INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )
+`);
+await db.query("CREATE INDEX IF NOT EXISTS local_video_jobs_queue_idx ON local_video_jobs (status, created_at)");
+await db.query(`
   CREATE TABLE IF NOT EXISTS payments (
     session_id TEXT PRIMARY KEY,
     email TEXT NOT NULL,
@@ -583,11 +677,137 @@ await db.query(`
 `);
 
 
+/* ---------- Worker local MiniMax H3 ---------- */
+app.post("/api/local-worker/claim", requireLocalWorker, async (_req, res) => {
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await client.query(
+      `SELECT j.generation_id, j.input_image, j.input_mime, h.prompt, h.duration
+       FROM local_video_jobs j
+       JOIN generation_history h USING (generation_id)
+       WHERE j.status = 'queued'
+       ORDER BY j.created_at
+       LIMIT 1
+       FOR UPDATE OF j SKIP LOCKED`
+    );
+    if (!result.rowCount) {
+      await client.query("COMMIT");
+      return res.status(204).end();
+    }
+    const job = result.rows[0];
+    await client.query(
+      "UPDATE local_video_jobs SET status = 'running', updated_at = now() WHERE generation_id = $1",
+      [job.generation_id]
+    );
+    await client.query("COMMIT");
+    res.json({
+      id: job.generation_id,
+      image: Buffer.from(job.input_image).toString("base64"),
+      imageMime: job.input_mime,
+      prompt: job.prompt || "",
+      duration: job.duration || 5,
+    });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("Local worker claim:", err?.message || err);
+    res.status(500).json({ error: "No se pudo reclamar el trabajo local." });
+  } finally {
+    client.release();
+  }
+});
+
+app.post("/api/local-worker/jobs/:id/complete", requireLocalWorker, express.raw({ type: "video/mp4", limit: "25mb" }), async (req, res) => {
+  const id = String(req.params.id || "");
+  const mp4 = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+  if (!/^[a-f0-9-]{36}$/i.test(id) || mp4.length < 12 || mp4.toString("ascii", 4, 8) !== "ftyp") {
+    return res.status(400).json({ error: "El MP4 o el identificador del trabajo no son válidos." });
+  }
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const updated = await client.query(
+      `UPDATE local_video_jobs SET status = 'done', output_data = $2, input_image = NULL,
+              error_message = NULL, updated_at = now()
+       WHERE generation_id = $1 AND status = 'running'
+       RETURNING generation_id`,
+      [id, mp4]
+    );
+    if (!updated.rowCount) {
+      const current = await client.query("SELECT status FROM local_video_jobs WHERE generation_id = $1", [id]);
+      await client.query("ROLLBACK");
+      if (current.rows[0]?.status === "done") return res.json({ ok: true, duplicate: true });
+      return res.status(409).json({ error: "El trabajo ya no está en ejecución." });
+    }
+    await client.query(
+      "UPDATE generation_history SET status = 'done', output_url = NULL, updated_at = now() WHERE generation_id = $1",
+      [id]
+    );
+    await client.query("COMMIT");
+    res.json({ ok: true });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("Local worker complete:", err?.message || err);
+    res.status(500).json({ error: "No se pudo guardar el vídeo local." });
+  } finally {
+    client.release();
+  }
+});
+
+app.post("/api/local-worker/jobs/:id/fail", requireLocalWorker, async (req, res) => {
+  const id = String(req.params.id || "");
+  if (!/^[a-f0-9-]{36}$/i.test(id)) return res.status(400).json({ error: "Identificador no válido." });
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const failed = await client.query(
+      `UPDATE local_video_jobs SET status = 'failed', error_message = $2, input_image = NULL, updated_at = now()
+       WHERE generation_id = $1 AND status IN ('queued', 'running')
+       RETURNING credits_charged`,
+      [id, String(req.body?.error || "La generación local falló.").slice(0, 500)]
+    );
+    if (!failed.rowCount) {
+      await client.query("ROLLBACK");
+      return res.json({ ok: true, alreadyFinished: true });
+    }
+    await client.query("UPDATE generation_history SET status = 'failed', updated_at = now() WHERE generation_id = $1", [id]);
+    if (failed.rows[0].credits_charged > 0) {
+      await client.query(
+        `UPDATE users SET credits = credits + $2
+         WHERE email = (SELECT email FROM generation_history WHERE generation_id = $1)`,
+        [id, failed.rows[0].credits_charged]
+      );
+    }
+    await client.query("COMMIT");
+    res.json({ ok: true });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("Local worker fail:", err?.message || err);
+    res.status(500).json({ error: "No se pudo registrar el fallo del trabajo." });
+  } finally {
+    client.release();
+  }
+});
+
+
 // Descarga desde el mismo dominio para forzar el nombre del archivo MP4.
 app.get("/api/download/:id", requireAuth, async (req, res) => {
   const id = String(req.params.id || "");
   if (!id || id.length > 200 || !/^[a-zA-Z0-9_-]+$/.test(id)) {
     return res.status(400).json({ error: "Identificador de vídeo no válido." });
+  }
+  const local = await db.query(
+    `SELECT j.output_data FROM local_video_jobs j
+     JOIN generation_history h USING (generation_id)
+     WHERE j.generation_id = $1 AND h.email = $2 AND j.status = 'done'`,
+    [id, req.user]
+  );
+  if (local.rowCount) {
+    res.setHeader("Content-Type", "video/mp4");
+    res.setHeader("Content-Disposition", 'attachment; filename="video-generado.mp4"');
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("Content-Length", local.rows[0].output_data.length);
+    return res.end(local.rows[0].output_data);
   }
   const saved = await db.query(
     "SELECT output_url FROM generation_history WHERE generation_id = $1 AND email = $2 AND status = 'done'",
@@ -621,6 +841,23 @@ app.get("/api/download/:id", requireAuth, async (req, res) => {
     if (!res.headersSent) res.status(502).json({ error: "Error al preparar la descarga del vídeo." });
     else res.destroy(err);
   }
+});
+
+app.get("/api/stream/:id", requireAuth, async (req, res) => {
+  const id = String(req.params.id || "");
+  if (!/^[a-f0-9-]{36}$/i.test(id)) return res.status(400).json({ error: "Identificador no válido." });
+  const result = await db.query(
+    `SELECT j.output_data FROM local_video_jobs j
+     JOIN generation_history h USING (generation_id)
+     WHERE j.generation_id = $1 AND h.email = $2 AND j.status = 'done'`,
+    [id, req.user]
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "No se encontró el vídeo en tu historial." });
+  res.setHeader("Content-Type", "video/mp4");
+  res.setHeader("Content-Disposition", 'inline; filename="video-generado.mp4"');
+  res.setHeader("Cache-Control", "private, no-store");
+  res.setHeader("Content-Length", result.rows[0].output_data.length);
+  res.end(result.rows[0].output_data);
 });
 
 

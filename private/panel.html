@@ -199,29 +199,40 @@ $("logout").addEventListener("click", async () => {
   location.reload();
 });
 
-// Cupo gratuito del día
+// Cuenta, créditos y capacidades del servidor autenticado
 async function loadQuota() {
   let q;
-  try { q = await (await fetch("/api/quota")).json(); } catch { return; }
+  try {
+    const response = await fetch("/api/me", { cache: "no-store" });
+    q = await response.json();
+    if (!response.ok) throw new Error(q.error || "No se pudo cargar la cuenta.");
+  } catch (err) {
+    $("quota").textContent = err.message || "No se pudo cargar la cuenta.";
+    return;
+  }
 
-  $("who").textContent = q.admin ? q.email : "";
-  $("logout").hidden = !q.admin;
-  $("loginLink").hidden = q.admin;
+  $("who").textContent = q.email || "";
+  $("logout").hidden = false;
+  $("loginLink").hidden = true;
 
-  // Herramientas que no están en el acceso gratuito
-  document.querySelector('.tab[data-tool="faceswap"]').hidden = !q.enabled.faceswap;
-  if (!q.enabled.faceswap && tool === "faceswap") selectTool("video");
+  // Solo Imagen a vídeo tiene una ruta de generación activa en este servidor.
+  document.querySelector('.tab[data-tool="image"]').hidden = true;
+  document.querySelector('.tab[data-tool="faceswap"]').hidden = true;
+  if (["image", "faceswap"].includes(tool)) selectTool("video");
 
   // Duraciones permitidas
-  [...$("duration").options].forEach((o) => { o.hidden = o.disabled = Number(o.value) > q.maxDuration; });
+  [...$("duration").options].forEach((o) => { o.hidden = o.disabled = Number(o.value) > Number(q.maxDuration || 15); });
   if (Number($("duration").value) > q.maxDuration) $("duration").value = "5";
 
   if (q.admin) {
-    $("quota").textContent = "Cuenta privada: sin límite diario.";
+    const provider = q.videoProvider === "local"
+      ? "vídeo local MiniMax H3 disponible."
+      : q.videoProvider === "magic-hour"
+        ? "vídeo conectado a Magic Hour."
+        : "el motor de vídeo aún no está conectado.";
+    $("quota").textContent = `Cuenta privada: ${provider}`;
   } else {
-    const r = q.remaining;
-    const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
-    $("quota").textContent = `Hoy te quedan ${plural(r.image, "imagen", "imágenes")} y ${plural(r.video, "vídeo", "vídeos")} gratis.`;
+    $("quota").textContent = `Créditos disponibles: ${Number(q.credits || 0)}.`;
   }
 }
 
